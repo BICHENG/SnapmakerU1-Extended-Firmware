@@ -791,8 +791,7 @@
             return response;
         }
 
-        // A quiet call reports through the status line, a loud one opens the log
-        // dialog that a Klipper restart needs.
+        // A quiet call reports through the status line; other calls open the action log.
         async function post(body, title, quiet) {
             if (!quiet) showAction(title);
             try {

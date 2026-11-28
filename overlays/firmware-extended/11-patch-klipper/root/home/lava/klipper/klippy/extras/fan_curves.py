@@ -1,5 +1,4 @@
 # Live cooling profiles for Snapmaker U1. GPL-3.0-or-later.
-import base64
 import json
 import logging
 import math
@@ -111,11 +110,11 @@ class FanCurves:
                 self.curves = _curves(json.load(stream))
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
             logging.warning('Invalid fan curve state: %s; using stock behaviour', error)
-        gcode = config.get_printer().lookup_object('gcode')
-        gcode.register_command('SET_FAN_CURVES', self.cmd_SET_FAN_CURVES,
-                               desc='Apply cooling curves without interrupting a print')
+        self.printer = config.get_printer()
+        self.printer.lookup_object('webhooks').register_endpoint(
+            'fan_curves/apply', self.handle_apply)
 
     @staticmethod
     def _for_fan(fan, curves):
@@ -129,25 +128,29 @@ class FanCurves:
         fan.fan_curve = self._for_fan(fan, self.curves)
         self.fans.append(fan)
 
-    def cmd_SET_FAN_CURVES(self, gcmd):
+    def handle_apply(self, web_request):
+        if self.printer.get_state_message()[1] != 'ready':
+            web_request.send({'applied': False, 'error': 'Klipper is not ready'})
+            return
         try:
-            encoded = gcmd.get('CONFIG')
-            if len(encoded) > 16384:
+            document = web_request.get('config', None)
+            if len(json.dumps(document, allow_nan=False)) > 16384:
                 raise ValueError('fan curve configuration is too large')
-            document = json.loads(base64.b64decode(encoded, validate=True))
             curves = _curves(document)
             changes = [(fan, self._for_fan(fan, curves)) for fan in self.fans]
-            # Persist before changing any fan. The command does not yield between assignments.
+            # Persist first; the reactor cannot run a fan callback between assignments.
             _persist(document)
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            raise gcmd.error('Fan curves unchanged: %s' % error)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
+            # Vendor webhooks escalate raised command errors into printer errors.
+            web_request.send({'applied': False, 'error': 'Fan curves unchanged: %s' % error})
+            return
         self.curves = curves
         for fan, curve in changes:
             fan.fan_curve = curve
             fan.reset_curve_state()
             fan.last_speed = fan.current_stepped_index = -1
         # Existing callbacks keep probe overrides and electrical limits in control.
-        gcmd.respond_info('Fan curves applied; cooling updates on the next fan cycle')
+        web_request.send({'applied': True, 'profile': document['profile']})
 
 
 def load_config(config):
