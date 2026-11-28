@@ -5,8 +5,11 @@
 #include <ctype.h>
 #include <math.h>
 #include <sys/stat.h>
-#define MAX_VERTICES 1000000
-#define MAX_LAYERS 20000
+#include <limits.h>
+/* CPU vertices, progress index and GPU copy share a bounded geometry budget. */
+#define MODEL_BUDGET (128u * 1024u * 1024u)
+#define VERTEX_BYTES (2 * sizeof(Vertex) + sizeof(uint64_t) / 2)
+#define LAYER_BYTES (sizeof(size_t) + sizeof(float))
 static const uint8_t colors[4][4]={{180,190,205,255},{246,196,65,255},{65,177,240,255},{255,86,63,255}};
 void gcode_free(Model *m) {free(m->vertices);free(m->line_end);free(m->layer_end);free(m->layer_z);memset(m,0,sizeof(*m));}
 void gcode_progress(const Model *m,uint64_t position,size_t *completed,unsigned *layer) {
@@ -17,22 +20,23 @@ void gcode_progress(const Model *m,uint64_t position,size_t *completed,unsigned 
     *layer=a<m->layers?a:(m->layers?m->layers-1:0);
 }
 static int fail(Model *m,const char *text) {snprintf(m->error,sizeof(m->error),"%s",text);return -1;}
-static int segment(Model *m,const double *a,const double *b,unsigned tool,int new_layer) {
-    if(m->count+2>MAX_VERTICES)return fail(m,"文件路径过多，无法预览");
+static int segment(Model *m,const double *a,const double *b,unsigned tool,int new_layer,
+                   int counting,size_t budget,unsigned *layer_capacity) {
+    if(m->count+2>(budget-(size_t)m->layers*LAYER_BYTES)/VERTEX_BYTES)
+        return fail(m,"模型超出预览内存预算");
     if(!m->layers||new_layer) {
-        if(m->layers==MAX_LAYERS)return fail(m,"文件层数过多");
-        m->layer_z[m->layers]=(float)b[2];
-        m->layer_end[m->layers++]=m->count;
+        if(m->layers==UINT_MAX||(size_t)(m->layers+1)*LAYER_BYTES>
+           budget-(m->count+2)*VERTEX_BYTES)return fail(m,"模型超出预览内存预算");
+        if(!counting){
+            if(m->layers>=*layer_capacity)return fail(m,"读取期间文件已改变");
+            m->layer_z[m->layers]=(float)b[2];
+            m->layer_end[m->layers]=m->count;
+        }
+        m->layers++;
+        if(counting&&m->layers>*layer_capacity)*layer_capacity=m->layers;
     }
-    if(m->count+2>m->capacity) {
-        size_t cap=m->capacity?m->capacity*2:16384;
-        if(cap>MAX_VERTICES)cap=MAX_VERTICES;
-        void *p=realloc(m->vertices,cap*sizeof(Vertex));
-        if(!p)return fail(m,"内存不足");
-        m->vertices=p;
-        p=realloc(m->line_end,cap/2*sizeof(uint64_t));if(!p)return fail(m,"内存不足");
-        m->line_end=p;m->capacity=cap;
-    }
+    if(counting){m->count+=2;if(m->count>m->capacity)m->capacity=m->count;return 0;}
+    if(m->count+2>m->capacity)return fail(m,"读取期间文件已改变");
     m->tools_used|=1u<<tool;
     for(int j=0;j<2;j++) {
         const double *p=j?b:a;
@@ -43,13 +47,8 @@ static int segment(Model *m,const double *a,const double *b,unsigned tool,int ne
     m->layer_end[m->layers-1]=m->count;
     return 0;
 }
-int gcode_load(Model *m,const char *path,const atomic_uint *generation,unsigned expected) {
-    gcode_free(m);
-    struct stat st;
-    if(stat(path,&st)||!S_ISREG(st.st_mode)||st.st_size>512*1024*1024)return fail(m,"无法读取 G-code 文件");
-    FILE *f=fopen(path,"r");if(!f)return fail(m,"无法打开 G-code 文件");
-    m->layer_end=calloc(MAX_LAYERS,sizeof(size_t));m->layer_z=calloc(MAX_LAYERS,sizeof(float));
-    if(!m->layer_end||!m->layer_z){fclose(f);return fail(m,"内存不足");}
+static int parse(Model *m,FILE *f,const atomic_uint *generation,unsigned expected,
+                 int counting,size_t budget,unsigned *layer_capacity) {
     for(int k=0;k<3;k++){m->min[k]=INFINITY;m->max[k]=-INFINITY;}
     double pos[3]={0},offset[3]={0},extrusion=0,unit=1,layer_z=-INFINITY;
     int relative=0,relative_e=0,plane=17,arc_absolute=0,explicit_layers=0,pending_layer=0;
@@ -131,19 +130,72 @@ int gcode_load(Model *m,const char *path,const atomic_uint *generation,unsigned 
             for(int i=1;i<=n;i++){
                 double t=(double)i/n,b[3]={cx+r*cos(start+sweep*t),cy+r*sin(start+sweep*t),pos[2]+(next[2]-pos[2])*t};
                 if(i==n)memcpy(b,next,sizeof(b));
-                if(segment(m,a,b,tool,new_layer&&i==1)){result=-1;break;}memcpy(a,b,sizeof(a));
+                if(segment(m,a,b,tool,new_layer&&i==1,counting,budget,layer_capacity)){result=-1;break;}memcpy(a,b,sizeof(a));
             }
-        } else if(draw&&hypot(next[0]-pos[0],next[1]-pos[1])>1e-6)result=segment(m,pos,next,tool,new_layer);
+        } else if(draw&&hypot(next[0]-pos[0],next[1]-pos[1])>1e-6)
+            result=segment(m,pos,next,tool,new_layer,counting,budget,layer_capacity);
         if(result)break;
         if(m->count>before){
-            off_t end=ftello(f);if(end<0){result=fail(m,"无法读取文件位置");break;}
-            for(size_t i=before/2;i<m->count/2;i++)m->line_end[i]=(uint64_t)end;
+            if(!counting){
+                off_t end=ftello(f);if(end<0){result=fail(m,"无法读取文件位置");break;}
+                for(size_t i=before/2;i<m->count/2;i++)m->line_end[i]=(uint64_t)end;
+            }
             pending_layer=0;layer_z=next[2];
         }
         memcpy(pos,next,sizeof(pos));extrusion=e;
     }
     if(ferror(f))result=fail(m,"读取文件失败");
-    fclose(f);
     if(!result&&!m->count)result=fail(m,"文件没有可显示的挤出路径");
+    return result;
+}
+static size_t model_budget(void) {
+    size_t budget=MODEL_BUDGET;
+    FILE *f=fopen("/proc/meminfo","r");
+    if(f){
+        char line[256];unsigned long long kb;
+        while(fgets(line,sizeof(line),f))if(sscanf(line,"MemAvailable: %llu kB",&kb)==1){
+            if(kb<MODEL_BUDGET/256)budget=(size_t)kb*256;
+            break;
+        }
+        fclose(f);
+    }
+    return budget;
+}
+static int same_file(const struct stat *a,const struct stat *b) {
+    return a->st_size==b->st_size&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&
+        a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&a->st_ctim.tv_sec==b->st_ctim.tv_sec&&
+        a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+int gcode_load(Model *m,const char *path,const atomic_uint *generation,unsigned expected) {
+    gcode_free(m);
+    FILE *f=fopen(path,"r");if(!f)return fail(m,"无法打开 G-code 文件");
+    struct stat before,after;
+    int result=0;size_t budget=model_budget();
+    if(fstat(fileno(f),&before)||!S_ISREG(before.st_mode))result=fail(m,"无法读取 G-code 文件");
+    /* Count first: exact allocation avoids growth peaks and arbitrary file/segment limits. */
+    unsigned layer_capacity=0;
+    if(!result)result=parse(m,f,generation,expected,1,budget,&layer_capacity);
+    unsigned layers=m->layers;size_t count=m->count;
+    if(!result&&m->capacity*VERTEX_BYTES+(size_t)layer_capacity*LAYER_BYTES>budget)
+        result=fail(m,"模型超出预览内存预算");
+    if(!result&&(fstat(fileno(f),&after)||!same_file(&before,&after)))result=fail(m,"读取期间文件已改变");
+    if(!result&&(generation&&atomic_load(generation)!=expected))result=fail(m,"已取消");
+    if(!result){
+        m->vertices=malloc(m->capacity*sizeof(Vertex));m->line_end=malloc(m->capacity/2*sizeof(uint64_t));
+        m->layer_end=malloc(layer_capacity*sizeof(size_t));m->layer_z=malloc(layer_capacity*sizeof(float));
+        if(!m->vertices||!m->line_end||!m->layer_end||!m->layer_z)result=fail(m,"内存不足");
+    }
+    if(!result&&fseeko(f,0,SEEK_SET))result=fail(m,"无法读取文件位置");
+    if(!result){
+        m->count=0;m->layers=0;
+        result=parse(m,f,generation,expected,0,budget,&layer_capacity);
+        if(!result&&(m->count!=count||m->layers!=layers||fstat(fileno(f),&after)||!same_file(&before,&after)))
+            result=fail(m,"读取期间文件已改变");
+    }
+    fclose(f);
+    if(result){
+        char error[sizeof(m->error)];memcpy(error,m->error,sizeof(error));
+        gcode_free(m);memcpy(m->error,error,sizeof(error));
+    }
     return result;
 }
