@@ -1,4 +1,3 @@
-import base64
 import copy
 import importlib.util
 import io
@@ -24,18 +23,16 @@ api = module('profile_editor', OVERLAY.parent /
              '02-firmware-config/root/usr/local/bin/fan_curves.py')
 
 
-class Command:
-    error = ValueError
-
+class WebRequest:
     def __init__(self, document):
-        self.encoded = base64.b64encode(json.dumps(document).encode()).decode()
+        self.document = document
         self.reply = None
 
-    def get(self, name):
-        assert name == 'CONFIG'
-        return self.encoded
+    def get(self, name, default=None):
+        assert name == 'config'
+        return self.document
 
-    def respond_info(self, reply):
+    def send(self, reply):
         self.reply = reply
 
 
@@ -69,11 +66,14 @@ class LiveCurvesTest(unittest.TestCase):
         context = patch.object(driver, 'FAN_CURVES_PATH', str(self.active))
         context.start()
         self.addCleanup(context.stop)
-        self.commands = {}
-        gcode = types.SimpleNamespace(register_command=lambda name, handler, **kwargs:
-                                      self.commands.update({name: handler}))
-        printer = types.SimpleNamespace(lookup_object=lambda name: gcode if name == 'gcode'
-                                        else self.fail('Unexpected printer access: ' + name))
+        self.endpoints = {}
+        webhooks = types.SimpleNamespace(register_endpoint=lambda name, handler:
+                                         self.endpoints.update({name: handler}))
+        self.klipper_state = 'ready'
+        printer = types.SimpleNamespace(
+            lookup_object=lambda name: webhooks if name == 'webhooks'
+            else self.fail('Unexpected printer access: ' + name),
+            get_state_message=lambda: ('', self.klipper_state))
         self.config = types.SimpleNamespace(get_printer=lambda: printer)
         self.controller = driver.FanCurves(self.config)
         self.fans = [Fan(name) for name in ['power_fan', 'fan0', 'fan1', 'fan2', 'fan3']]
@@ -82,10 +82,16 @@ class LiveCurvesTest(unittest.TestCase):
         self.document = {'version': 1, 'profile': 'quiet', 'curves': {
             'power': [[45, .3], [260, .6]], 'nozzle': [[45, .2], [260, .8]]}}
 
+    def request(self, document):
+        request = WebRequest(document)
+        self.endpoints['fan_curves/apply'](request)
+        self.assertIsNotNone(request.reply)
+        return request.reply
+
     def apply(self, document):
-        command = Command(document)
-        self.commands['SET_FAN_CURVES'](command)
-        self.assertIsNotNone(command.reply)
+        reply = self.request(document)
+        self.assertTrue(reply['applied'], reply)
+        return reply
 
     def test_apply_all_fans_and_restore_after_startup(self):
         self.apply(self.document)
@@ -105,16 +111,18 @@ class LiveCurvesTest(unittest.TestCase):
         invalid = copy.deepcopy(self.document)
         invalid['curves']['power'][0][1] = .5
         invalid['curves']['nozzle'][0][1] = float('nan')
-        with self.assertRaisesRegex(ValueError, 'unchanged'):
-            self.apply(invalid)
+        reply = self.request(invalid)
+        self.assertFalse(reply['applied'])
+        self.assertIn('unchanged', reply['error'])
         self.assertEqual(self.active.read_bytes(), before)
         self.assertEqual([fan.fan_curve for fan in self.fans], values)
 
     def test_persistence_failure_does_not_change_running_curves(self):
         before = self.active.read_bytes()
         with patch.object(driver.os, 'replace', side_effect=OSError('disk error')):
-            with self.assertRaisesRegex(ValueError, 'unchanged'):
-                self.apply(self.document)
+            reply = self.request(self.document)
+        self.assertFalse(reply['applied'])
+        self.assertIn('unchanged', reply['error'])
         self.assertEqual(self.active.read_bytes(), before)
         self.assertTrue(all(fan.fan_curve is None for fan in self.fans))
         self.assertEqual(list(Path(self.folder.name).glob('.fan-curves-*')), [])
@@ -130,28 +138,42 @@ class LiveCurvesTest(unittest.TestCase):
         self.apply({'version': 1, 'profile': 'stock'})
         self.assertTrue(all(fan.fan_curve is None for fan in self.fans))
 
-    def test_save_does_not_apply_and_unknown_command_never_restarts(self):
+    def test_invalid_requests_return_errors_without_raising_printer_errors(self):
+        before = self.active.read_bytes()
+        overflow = copy.deepcopy(self.document)
+        overflow['curves']['nozzle'][0][1] = 10 ** 400
+        for document in [None, [], {'version': 2}, overflow,
+                         dict(self.document, profile='x' * 16384)]:
+            with self.subTest(document=str(document)[:80]):
+                self.assertFalse(self.request(document)['applied'])
+        self.assertEqual(self.active.read_bytes(), before)
+
+    def test_unready_printer_rejects_apply(self):
+        before = self.active.read_bytes()
+        for state in ['startup', 'shutdown', 'error']:
+            self.klipper_state = state
+            self.assertFalse(self.request(self.document)['applied'])
+        self.assertEqual(self.active.read_bytes(), before)
+
+    def test_save_does_not_apply_and_unknown_endpoint_never_restarts(self):
         api.create_profile('quiet')
         before = self.active.read_bytes()
         api.save_profile('quiet', self.document['curves'])
         self.assertEqual(self.active.read_bytes(), before)
-        with patch.object(api.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"result":{}}')) as call:
+        error = api.urllib.error.HTTPError('http://localhost', 404, 'Not found', {}, None)
+        with patch.object(api.urllib.request, 'urlopen', side_effect=error) as call:
             with self.assertRaisesRegex(api.FanCurveError, 'does not support'):
                 api.apply_profile('quiet')
         self.assertEqual(call.call_count, 1)
         self.assertEqual(self.active.read_bytes(), before)
 
     def transport(self, request, **kwargs):
-        if isinstance(request, str):
-            self.assertTrue(request.endswith('/printer/gcode/help'))
-            return io.BytesIO(b'{"result":{"SET_FAN_CURVES":"Apply cooling curves"}}')
-        script = json.loads(request.data)['script']
-        prefix = 'SET_FAN_CURVES CONFIG='
-        self.assertTrue(script.startswith(prefix))
-        self.apply(json.loads(base64.b64decode(script[len(prefix):])))
-        return io.BytesIO(b'{"result":"ok"}')
+        self.assertTrue(request.full_url.endswith('/printer/fan_curves/apply'))
+        self.assertEqual(request.method, 'POST')
+        reply = self.request(json.loads(request.data)['config'])
+        return io.BytesIO(json.dumps({'result': reply}).encode())
 
-    def test_editor_apply_and_active_delete_use_native_command(self):
+    def test_editor_apply_and_active_delete_use_native_endpoint(self):
         api.create_profile('quiet')
         with patch.object(api.urllib.request, 'urlopen', side_effect=self.transport):
             api.apply_profile('quiet', self.document['curves'])
@@ -163,10 +185,8 @@ class LiveCurvesTest(unittest.TestCase):
 
     def test_lost_acknowledgement_does_not_roll_back_successful_apply(self):
         def lost_reply(request, **kwargs):
-            response = self.transport(request, **kwargs)
-            if not isinstance(request, str):
-                raise TimeoutError('reply lost')
-            return response
+            self.transport(request, **kwargs)
+            raise TimeoutError('reply lost')
         api.create_profile('quiet')
         with patch.object(api.urllib.request, 'urlopen', side_effect=lost_reply):
             with self.assertRaisesRegex(api.FanCurveError, 'not confirmed'):

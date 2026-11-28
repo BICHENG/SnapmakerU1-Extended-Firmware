@@ -1,5 +1,4 @@
 import functools
-import base64
 import json
 import math
 import os
@@ -494,26 +493,21 @@ def _active_document(profile, curves=None):
 
 
 def _apply_live(document):
-    encoded = base64.b64encode(json.dumps(document, allow_nan=False).encode()).decode()
     request = urllib.request.Request(
-        'http://127.0.0.1:7125/printer/gcode/script',
-        data=json.dumps({'script': 'SET_FAN_CURVES CONFIG=' + encoded}).encode(),
+        'http://127.0.0.1:7125/printer/fan_curves/apply',
+        data=json.dumps({'config': document}, allow_nan=False).encode(),
         headers={'Content-Type': 'application/json'}, method='POST')
     try:
-        with urllib.request.urlopen('http://127.0.0.1:7125/printer/gcode/help', timeout=5) as response:
-            commands = json.load(response).get('result', {})
-        if 'SET_FAN_CURVES' not in commands:
-            raise FanCurveError('Installed Klipper does not support live fan curves; no restart was attempted')
         with urllib.request.urlopen(request, timeout=10) as response:
-            result = json.load(response)
-    except FanCurveError:
-        raise
+            result = json.load(response).get('result', {})
     except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise FanCurveError('Installed Klipper does not support live fan curves; no restart was attempted')
         raise FanCurveError('Live fan apply failed: %s' % error.read().decode('utf-8', 'replace'))
     except (OSError, ValueError) as error:
         # A lost acknowledgement may follow a successful command; never roll back its file.
         raise FanCurveError('Live fan apply was not confirmed; refresh the active profile: %s' % error)
-    if result.get('result') != 'ok':
+    if not isinstance(result, dict) or result.get('applied') is not True:
         raise FanCurveError('Live fan apply failed: %s' % result)
 
 
