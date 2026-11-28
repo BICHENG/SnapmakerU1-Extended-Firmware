@@ -60,6 +60,9 @@ jobs:
       - name: Check remote screen lifecycle
         if: hashFiles('overlays/firmware-extended/61-app-remote-screen/test/screen-lifecycle.test.mjs') != ''
         run: node --test overlays/firmware-extended/61-app-remote-screen/test/screen-lifecycle.test.mjs
+      - name: Check live fan curves
+        if: hashFiles('overlays/firmware-extended/11-patch-klipper/test/test_fan_curves.py') != ''
+        run: python3 -m unittest discover -s overlays/firmware-extended/11-patch-klipper/test -v
       - name: Build firmware
         run: |
           ./dev.sh make firmware
