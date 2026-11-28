@@ -1,10 +1,10 @@
 # Personal feature branches
 
-The maintained branches below include upstream `e086afa5068e3f724aa6ff9ca193dc742213c3c3`, checked on 2026-11-04. Publish work to the owner's fork. Opening a PR remains a separate user decision.
+Checked on 2026-11-29 against upstream `258e4acbce310aef9988125d4c9c868daced17ab`, 24 commits after the previously integrated `e086afa`. Publish work to the owner's fork. Opening a PR remains a separate user decision. Repository updates do not deploy firmware.
 
 | Branch | Responsibility | Build profile |
 | --- | --- | --- |
-| fancurves | Fan curves, editor and Klipper integration | extended |
+| fancurves | Fan curves, editor and native Klipper live apply during printing | extended |
 | balanced-low-current | Permit Balanced with reduced X/Y current; retain the Aggressive restriction | extended |
 | printers-sonic | Network microphone through ALSA and snd-aloop | extended-BICHENG |
 | gpu | Mali runtime, native factory/Helix widget drawing, shared G-code and complete-frame presentation | extended-BICHENG |
@@ -13,7 +13,11 @@ The maintained branches below include upstream `e086afa5068e3f724aa6ff9ca193dc74
 | stock-ui | Daily integration of gui, fancurves, balanced-low-current and printers-sonic | extended-BICHENG |
 | develop | Unmodified upstream develop | Upstream defaults |
 
-Merge upstream into each feature branch, then merge the UI features into `gui` and product features into `stock-ui`. Preserve published history. Branch advancement, Actions success and a verified printer deployment are separate facts.
+`develop`, `fancurves`, `balanced-low-current`, `printers-sonic` and `gui-remote` now contain all 24 upstream commits. These branches select stock 2.1.2.159 and Helix 1.1.1. Remote protocol/lifecycle and live fan changes passed host tests; full firmware build and device acceptance are still separate gates.
+
+`gpu`, `gui` and `stock-ui` intentionally retain the tested stock 2.1.0.157 / Helix 1.0.7 base. The stock adapter verifies an exact ELF and private ABI; the Helix GPU source patcher verifies 1.0.7 and its source revision. A textually clean upstream merge would fail those checks. Re-audit stock 2.1.2.159 and port the Helix patch to 1.1.1 before advancing these three branches. Do not merge a newly updated feature tip into them just to reduce the commit count.
+
+The large-model parser fix is in `gpu`, `gui` and `stock-ui`. Live fan apply is in `fancurves` and `stock-ui`; the latter received only the fan change, without importing the incompatible firmware baseline. Once the UI adapters support the new versions, merge upstream and the feature tips normally, preserving published history.
 
 `71-ui-gpu` owns GPU startup, shared GPU output, widget renderers, the G-code library, presentation and the Helix adapter. `72-stock-ui` owns only the factory G-code controls and lifecycle adapter. It does not keep a second parser, camera or rendering engine. See [GPU architecture](gpu-architecture.md) for tested behavior, failure handling and measurements.
 
