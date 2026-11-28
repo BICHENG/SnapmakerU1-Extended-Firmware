@@ -48,5 +48,27 @@ int main(int argc,char **argv){
     gcode_progress(&m,m.line_end[0]-1,&end,&layer);assert(end==0);
     gcode_progress(&m,m.line_end[0],&end,&layer);assert(end==m.count);
     gcode_free(&m);
+    m=load("M83\nG1 X10 E1\nG1 X20 E1\nG1 Y10 E1\n;LAYER_CHANGE\nG1 Z.2\nG1 Y20 E1\n",0);
+    assert(m.count==2&&m.layers==1&&m.vertices[0].x==20);gcode_free(&m);
+    char path[]="/tmp/stock-large-gcode-XXXXXX";int fd=mkstemp(path);assert(fd>=0);
+    FILE *large=fdopen(fd,"w");assert(large);fputs("M83\n",large);
+    for(unsigned i=0;i<600001;i++)fprintf(large,"G1 X%u E1\n",1+i%2);
+    fclose(large);
+    assert(gcode_load(&m,path,NULL,0)==0);
+    assert(m.count==1200002&&m.layers==1&&m.capacity==m.count);
+    gcode_progress(&m,UINT64_MAX,&end,&layer);assert(end==m.count&&layer==0);gcode_free(&m);
+    large=fopen(path,"w");assert(large);fputs("M83\n",large);
+    for(unsigned i=0;i<20001;i++)fprintf(large,";LAYER_CHANGE\nG1 X%u E1\n",1+i%2);
+    fclose(large);
+    assert(gcode_load(&m,path,NULL,0)==0);assert(m.layers==20001&&m.count==40002);gcode_free(&m);
+    atomic_uint cancelled=1;
+    assert(gcode_load(&m,path,&cancelled,0)==-1);
+    assert(!strcmp(m.error,"已取消")&&!m.vertices&&!m.layer_end&&m.count==0);
+    large=fopen(path,"w");assert(large);fputs("M83\n",large);
+    for(unsigned i=0;i<2000000;i++)fprintf(large,"G1 X%u E1\n",1+i%2);
+    fclose(large);
+    assert(gcode_load(&m,path,NULL,0)==-1);
+    assert(!strcmp(m.error,"模型超出预览内存预算")&&!m.vertices&&!m.line_end&&m.count==0);
+    gcode_free(&m);unlink(path);
     puts("G-code behavior checks passed");
 }
