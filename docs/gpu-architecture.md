@@ -70,6 +70,23 @@ or a full UI remake.
 
 `libgcode-preview.so` exports `gcode_preview_get_api(2)`. The factory adapter in `72-stock-ui` and the U1 Helix widget use this versioned C API. The library owns parsing, file identity, current-layer following, cameras, geometry, supersampling and rendering. Both UIs display the same native palette, opaque selected layer, translucent surrounding layers and estimated time.
 
+The parser no longer rejects a file at 500,000 segments, 20,000 layers or
+512 MiB of input. It streams a counting pass, allocates the required arrays
+once, then parses the geometry. File metadata and resulting counts must remain
+consistent across both passes; cancellation releases partial allocations.
+Geometry is bounded by the lesser of 128 MiB and one quarter of the available
+system memory, accounting for CPU vertices, the progress index, layer metadata
+and the GPU vertex copy. This is a geometry budget, not an absolute process-RSS
+guarantee or unlimited model support. Models above it still fail explicitly.
+No paths or layers are sampled away. The tradeoff is a second parsing pass.
+
+A 38,499,983-byte, 587-layer user file previously failed at vertex 1,000,000.
+Offline validation now loads all 1,787,918 vertices; geometry, layers, bounds,
+tool colors and progress offsets match an uncapped reference. CPU geometry
+allocation is 35,765,404 bytes instead of the reference's 41,950,084 bytes,
+plus 28,606,688 bytes for the GPU vertex copy. This code-only check on
+2026-11-29 does not establish large-model GPU performance on the printer.
+
 Line segments are instanced triangle strips over the existing endpoint VBO.
 The shader expands them in screen space; there is no CPU tessellation or
 second geometry copy. The existing 960×640 supersampling, layer opacity,
