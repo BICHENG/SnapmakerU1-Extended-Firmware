@@ -1,10 +1,12 @@
 import functools
+import base64
 import json
 import math
 import os
-import subprocess
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 
 
 CONFIG_DIR = os.environ.get(
@@ -51,12 +53,7 @@ STOCK_NOZZLE = [
 ]
 STOCK_POWER = [[45, 0.6], [260, 0.6]]
 
-# The profile files, the active file and the restart of Klipper belong to one
-# change. The init script of Klipper refuses a restart that runs next to
-# another one, so two changes that arrive at the same time would leave the
-# running profile and the file behind it out of step: the second restart
-# fails, and the rollback of the failed restart puts the running profile back.
-# One change at a time keeps them in step.
+# Serialize profile edits in this process; Klipper owns applying and persisting active curves.
 STATE_LOCK = threading.RLock()
 
 
@@ -351,7 +348,7 @@ def rename_profile(name, new_name, curves=None):
 
 
 @one_change_at_a_time
-def delete_profile(name, restart=True):
+def delete_profile(name):
     """Remove the file of a profile.
 
     A profile that is running is removed as well: the printer goes back to
@@ -363,7 +360,7 @@ def delete_profile(name, restart=True):
     if current_profile() == name:
         # The stock curves are applied first, so the running curve always
         # has a file behind it.
-        apply_profile(STOCK_PROFILE, restart=restart)
+        apply_profile(STOCK_PROFILE)
     os.unlink(_profile_path(name))
     return name
 
@@ -496,25 +493,32 @@ def _active_document(profile, curves=None):
     return _load_profile(profile)
 
 
-def _restart_klipper():
-    return subprocess.run(
-        ['/etc/init.d/S60klipper', 'restart'],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, timeout=120).returncode
-
-
-def _restore(path, previous):
-    if previous is None:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-    else:
-        _atomic_bytes(path, previous)
+def _apply_live(document):
+    encoded = base64.b64encode(json.dumps(document, allow_nan=False).encode()).decode()
+    request = urllib.request.Request(
+        'http://127.0.0.1:7125/printer/gcode/script',
+        data=json.dumps({'script': 'SET_FAN_CURVES CONFIG=' + encoded}).encode(),
+        headers={'Content-Type': 'application/json'}, method='POST')
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:7125/printer/gcode/help', timeout=5) as response:
+            commands = json.load(response).get('result', {})
+        if 'SET_FAN_CURVES' not in commands:
+            raise FanCurveError('Installed Klipper does not support live fan curves; no restart was attempted')
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.load(response)
+    except FanCurveError:
+        raise
+    except urllib.error.HTTPError as error:
+        raise FanCurveError('Live fan apply failed: %s' % error.read().decode('utf-8', 'replace'))
+    except (OSError, ValueError) as error:
+        # A lost acknowledgement may follow a successful command; never roll back its file.
+        raise FanCurveError('Live fan apply was not confirmed; refresh the active profile: %s' % error)
+    if result.get('result') != 'ok':
+        raise FanCurveError('Live fan apply failed: %s' % result)
 
 
 @one_change_at_a_time
-def apply_profile(profile, curves=None, restart=True):
+def apply_profile(profile, curves=None):
     profile = _canonical_profile(profile)
     if profile == STOCK_PROFILE:
         document = {'version': 1, 'profile': STOCK_PROFILE}
@@ -524,21 +528,7 @@ def apply_profile(profile, curves=None, restart=True):
             # the running curve is the one on the screen.
             save_profile(profile, curves)
         document = _active_document(profile)
-    try:
-        with open(ACTIVE_PATH, 'rb') as stream:
-            previous = stream.read()
-    except FileNotFoundError:
-        previous = None
-    _atomic_json(ACTIVE_PATH, document)
-    if restart:
-        try:
-            result = _restart_klipper()
-        except Exception:
-            _restore(ACTIVE_PATH, previous)
-            raise
-        if result != 0:
-            _restore(ACTIVE_PATH, previous)
-            raise FanCurveError('Klipper restart failed')
+    _apply_live(document)
     return profile
 
 

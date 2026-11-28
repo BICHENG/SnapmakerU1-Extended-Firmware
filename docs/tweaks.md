@@ -134,11 +134,15 @@ The setting is available under **Settings → Tweaks → Fan Curves**. The curve
 - Click a point to select it, then edit its temperature and duty in the fields under the chart.
 - A press takes hold of the point that is nearest to it, so a point is easy to grab even when the press lands beside the dot.
 - The profile menu creates a new profile, renames one, deletes one, and puts the shipped profile back.
-- **Save** writes the curve into the profile file. **Apply** makes that profile the running one and restarts Klipper.
+- **Save** writes the curve into the profile file. **Apply** changes cooling on the next fan control cycle, including during a print, without restarting Klipper.
 
 The editor draws the selected curve next to the stock curve. A profile that is running can be deleted: the printer goes back to the stock curves first, so the running curve always has a file behind it.
 
-Applying an option atomically replaces `/oem/printer_data/config/extended/fan-curves-active.json` and restarts Klipper. When the printer is upgraded from the older editor, the curve it kept in `fan-curves.json` is imported as a profile file named `custom`, so nothing you drew is lost. `Stock` names the printer's own stepped tables in the active file and leaves the original printer configuration in control. A legacy `20_fan_curves.cfg` is renamed before Klipper starts so an older install cannot be loaded accidentally.
+Applying sends one `SET_FAN_CURVES CONFIG=<base64 JSON>` command through Moonraker. The native Klipper module validates both curves before changing anything, atomically replaces `/oem/printer_data/config/extended/fan-curves-active.json`, then switches all registered fans in the same command. Existing one-second fan callbacks apply the new curves. Probe overrides, faulty-toolhead bypass, minimum duty and electrical limits remain in the fan driver. Invalid input or a failed file replacement leaves the running curves unchanged. Older installations without this command reject live apply; the editor never falls back to a restart. A lost network acknowledgement is reported as unconfirmed, and refreshing reads the active file rather than undoing a possibly successful command.
+
+Live cooling changes during a print are supported. They affect the power fan and four hotend heatsink fans; slicer-controlled part-cooling fans remain separate. Saving alone changes no running curve. Deleting the active profile applies Stock live before removing its profile file.
+
+When upgrading from the older editor, `fan-curves.json` is imported as the `custom` profile. `Stock` selects the printer's original stepped tables. A legacy `20_fan_curves.cfg` is renamed before Klipper starts so an older install cannot be loaded accidentally.
 
 **Risks:**
 

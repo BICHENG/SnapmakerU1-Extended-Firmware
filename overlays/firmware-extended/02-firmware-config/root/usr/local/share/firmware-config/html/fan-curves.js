@@ -1056,8 +1056,8 @@
             }
             const label = profileLabel(selectedProfile);
             const message = selectedProfile === 'stock'
-                ? 'Applying the stock curves restarts Klipper and may interrupt a print. Continue?'
-                : `${state.notice}\n\nApplying restarts Klipper and may interrupt a print. Continue?`;
+                ? 'Use the stock cooling curves now? Printing continues without restarting Klipper.'
+                : `${state.notice}\n\nUse these cooling curves now, including during a print? Klipper will not restart.`;
             showConfirm(`Apply ${label}`, message, async () => {
                 closeConfirm();
                 try {
