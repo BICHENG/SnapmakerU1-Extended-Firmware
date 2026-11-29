@@ -1,6 +1,6 @@
 # GPU and display architecture
 
-Updated 2026-11-04. `gpu` owns GPU startup, native widget drawing, one shared G-code renderer and complete-frame presentation. The factory UI remains primary. Its layout, application state and input handling stay in the original executable. Helix retains its upstream application and uses the same G-code library.
+Updated 2026-11-29. `gpu` owns GPU startup, native widget drawing, one shared G-code renderer and complete-frame presentation. The factory UI remains primary. Its layout, application state and input handling stay in the original executable. Helix retains its upstream application and uses the same G-code library.
 
 ## Rendering and presentation
 
@@ -23,9 +23,18 @@ flowchart TD
 
 The new widget routes execute fills, glyph compositing, images and layers on the GPU. They replace CPU display rasterization. Font decoding, layout and application logic remain on the CPU. The factory UI also prepares small canvas assets on worker threads; those are counted separately from display drawing.
 
-`stock-display` is the sole factory main-loop hook. After installing the presenter it optionally loads `libstock-gpu.so` and calls `stock_gpu_tick`. The adapter checks the exact 2.1.0.157 executable hash, draw-unit ownership, buffer geometry and format before changing the display draw queue. Unknown executables bypass private calls. The older 2.0 adapter only retains its previously verified timer change; it is not a supported native GPU target.
+`stock-display` is the sole factory main-loop hook. After installing the presenter it optionally loads `libstock-gpu.so` and calls `stock_gpu_tick`. The adapter checks the exact 2.1.2.159 executable hash, draw-unit ownership, buffer geometry and format before changing the display draw queue. Unknown executables bypass private calls. The older 2.0 adapter only retains its previously verified timer change; it is not a supported native GPU target.
 
-Helix is pinned to 1.0.7 / `faed4e35010e970ba5612e9b2e109c52a11965a6` and its LVGL submodule. The U1 build uses fbdev and LVGL's NanoVG GLES3 draw unit. Patches fix font bitmap stride, layer ownership/clearing, opacity and clipping, and batch glyphs in an A8 atlas. Other platforms retain upstream renderer selection. `ENABLE_OPENGLES=no` disables Helix's separate display backend; it does not disable the U1 NanoVG draw unit.
+Helix is pinned to 1.1.1 / `334379da65d5eb60e446c4f77110ba98bdbe197d` and its LVGL submodule. The U1 build uses fbdev and LVGL's NanoVG GLES3 draw unit. Patches fix font bitmap stride, layer ownership/clearing, opacity and clipping, and batch glyphs in an A8 atlas. Other platforms retain upstream renderer selection. `ENABLE_OPENGLES=no` disables Helix's separate display backend; it does not disable the U1 NanoVG draw unit.
+
+The 2.1.2 port was checked against stock GUI SHA256
+`fe4f383c6964e1bb6401685163607aa7ad48361bfaf42a7b31b4c7d95bc32159`.
+All 56 consumed function bodies retain their normalized instructions and exact
+control flow; the global GOT and three widget classes move by 0x1000. Their
+relocations and class layouts were verified separately. All 406 assertion sites
+were audited again. Helix 1.1.1 uses namespaced preview APIs and a separate print
+preview controller; the adapter follows that lifecycle and the upstream patch
+marker checks. These are offline compatibility checks, not device acceptance.
 
 Both routes retain dirty regions in a GPU framebuffer. Their last LVGL flush waits for completed GPU work, copies the image and submits one complete frame. An unsupported display task rejects the incomplete frame, restores software drawing and invalidates the full screen. Recovery is sticky until UI restart. `/tmp/ui-renderer.json` includes PID, renderer, GPU and CPU display counts, rejected frames and reason. A stale report from another PID is not evidence about the running UI.
 
@@ -51,7 +60,9 @@ Capstone, but neither is a firmware dependency. The host test also accepts
 the original ELF and verifies that only the 406 proven call words change.
 Unknown hashes or unexpected call counts retain original behavior.
 
-Three actual Settings scroll runs per condition, on the same printer and
+The following measurements are from the previous 2.1.0.157 device baseline,
+not measurements of 2.1.2.159. Three actual Settings scroll runs per condition,
+on the same printer and
 22 ms policy, measured the following. CPU percentages refer to one core;
 publication FPS does not measure input-to-photon latency.
 
@@ -69,6 +80,14 @@ support a small release-policy fix, not additional asynchronous output queues
 or a full UI remake.
 
 `libgcode-preview.so` exports `gcode_preview_get_api(2)`. The factory adapter in `72-stock-ui` and the U1 Helix widget use this versioned C API. The library owns parsing, file identity, current-layer following, cameras, geometry, supersampling and rendering. Both UIs display the same native palette, opaque selected layer, translucent surrounding layers and estimated time.
+
+Visible printing previews sample status every 100 ms (previously 250 ms).
+When the slicer and parsed model layer counts agree, following uses the machine's
+reported current layer and clips the byte-position highlight to that layer.
+Missing or incompatible layer metadata falls back to the file index. Manual
+selection remains manual. No printhead marker is drawn. Klipper's file position
+describes queued commands, so within-layer highlighting is not an exact measure
+of executed motor motion. Polling faster does not remove that distinction.
 
 The parser no longer rejects a file at 500,000 segments, 20,000 layers or
 512 MiB of input. It streams a counting pass, allocates the required arrays

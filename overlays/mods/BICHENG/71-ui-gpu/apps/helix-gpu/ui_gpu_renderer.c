@@ -15,6 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 
+_Static_assert(LV_COLOR_DEPTH == 32, "U1 GPU widgets and presenter require 32-bit color");
+
 static struct {
     lv_display_t *display;
     lv_draw_nanovg_unit_t *unit;

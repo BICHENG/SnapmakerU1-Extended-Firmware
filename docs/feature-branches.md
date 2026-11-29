@@ -13,11 +13,9 @@ Checked on 2026-11-29 against upstream `258e4acbce310aef9988125d4c9c868daced17ab
 | stock-ui | Daily integration of gui, fancurves, balanced-low-current and printers-sonic | extended-BICHENG |
 | develop | Unmodified upstream develop | Upstream defaults |
 
-`develop`, `fancurves`, `balanced-low-current`, `printers-sonic` and `gui-remote` now contain all 24 upstream commits. These branches select stock 2.1.2.159 and Helix 1.1.1. Remote protocol/lifecycle and live fan changes passed host tests; full firmware build and device acceptance are still separate gates.
+All eight maintained branches contain upstream `258e4ac` and select stock 2.1.2.159 / Helix 1.1.1. The factory private ABI and assertion sites were audited against the new ELF; Helix is rebuilt from its pinned 1.1.1 source with the shared native renderer. Unknown binaries and mismatched Helix assets remain rejected.
 
-`gpu`, `gui` and `stock-ui` intentionally retain the tested stock 2.1.0.157 / Helix 1.0.7 base. The stock adapter verifies an exact ELF and private ABI; the Helix GPU source patcher verifies 1.0.7 and its source revision. A textually clean upstream merge would fail those checks. Re-audit stock 2.1.2.159 and port the Helix patch to 1.1.1 before advancing these three branches. Do not merge a newly updated feature tip into them just to reduce the commit count.
-
-The large-model parser fix is in `gpu`, `gui` and `stock-ui`. Live fan apply is in `fancurves` and `stock-ui`; the latter received only the fan change, without importing the incompatible firmware baseline. Once the UI adapters support the new versions, merge upstream and the feature tips normally, preserving published history.
+The large-model parser and machine-layer following belong to `gpu`. The camera compatibility guard belongs to `gui-remote`. Live fan apply belongs to `fancurves`. `gui` merges the UI features; `stock-ui` merges the complete feature tips, including audio and Balanced compatibility. Preserve these ancestry relationships and published history. Passing an offline test or firmware build does not constitute a printer deployment or live acceptance.
 
 `71-ui-gpu` owns GPU startup, shared GPU output, widget renderers, the G-code library, presentation and the Helix adapter. `72-stock-ui` owns only the factory G-code controls and lifecycle adapter. It does not keep a second parser, camera or rendering engine. See [GPU architecture](gpu-architecture.md) for tested behavior, failure handling and measurements.
 
