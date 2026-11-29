@@ -40,6 +40,7 @@
 (() => {
   'use strict';
   const TARGET_RATE = 48000, CHUNK_SECONDS = 0.25, MAX_QUEUE = 4, SPECTRUM_MIN_HZ = 20, SPECTRUM_MAX_HZ = 20000, SPECTRUM_MIN_DB = -100, SPECTRUM_MAX_DB = -20;
+  const SILENT_CAPTURE_FRAMES = TARGET_RATE * 5;
   const WORKLET_SOURCE = `
     class CaptureProcessor extends AudioWorkletProcessor {
       constructor() {
@@ -457,6 +458,15 @@
     audioContext = null;
     if (closing && closing.state !== 'closed') closing.close().catch(() => {});
   }
+  async function resumeAudio(context) {
+    let timer;
+    const deadline = new Promise(resolve => { timer = window.setTimeout(() => resolve(false), 5000); });
+    try {
+      return await Promise.race([context.resume().then(() => true), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   async function startCapture() {
     if (!autoStartEnabled || (session && !transportFailed) || audioContext || stopping || sendPromise) return;
     if (starting) { pendingStart = true; return; }
@@ -479,7 +489,7 @@
       try { audioContext = new AudioContext({ sampleRate: TARGET_RATE, latencyHint: 'interactive' }); }
       catch (_) { audioContext = new AudioContext({ latencyHint: 'interactive' }); }
       if (!audioContext.audioWorklet) throw new Error('当前浏览器不支持采集');
-      await audioContext.resume();
+      if (!(await resumeAudio(audioContext))) { recoverCapture(run); return; }
       if (run !== captureGeneration) return;
       sampleRate = audioContext.sampleRate;
       if (sampleRate !== TARGET_RATE) throw new Error(`这台设备的浏览器只能给 ${formatRate(sampleRate)}，打印机需要 ${formatRate(TARGET_RATE)}`);
@@ -501,10 +511,18 @@
       captureNode = new AudioWorkletNode(audioContext, 'phone-mic-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
       silentGain = audioContext.createGain(); silentGain.gain.value = 0;
       analyserNode.connect(silentGain); sourceNode.connect(captureNode).connect(silentGain).connect(audioContext.destination);
+      let zeroFrames = null;
       captureNode.port.onmessage = ({ data }) => {
-        if (!accepting || transportFailed) return;
+        if (run !== captureGeneration || !accepting || transportFailed) return;
+        const samples = new Float32Array(data.samples);
+        if (samples.some(sample => sample !== 0)) {
+          zeroFrames = 0;
+        } else if (zeroFrames !== null) {
+          zeroFrames += samples.length;
+          if (zeroFrames >= SILENT_CAPTURE_FRAMES) { recoverCapture(run); return; }
+        }
         enqueue({
-          ...data, samples: new Float32Array(data.samples),
+          ...data, samples,
           clientUs: Math.round(performance.now() * 1000),
           contextUs: Math.round(audioContext.currentTime * 1e6),
         });
@@ -541,7 +559,7 @@
     await acquireWakeLock();
     if (run !== captureGeneration) return;
     try {
-      if (context.state !== 'running') await context.resume();
+      if (context.state !== 'running' && !(await resumeAudio(context))) { recoverCapture(run); return; }
       if (lastTrack?.readyState === 'ended') recoverCapture(run);
     } catch (_) { recoverCapture(run); }
   }

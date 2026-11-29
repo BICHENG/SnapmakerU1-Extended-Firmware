@@ -65,6 +65,10 @@ Request deadlines include the response body. Receive health uses sample-counter
 progress and the phone's monotonic clock, so printer clock changes do not cause
 a false disconnect. Page updates preserve the active capture and respect an
 explicit stop. Returning to the foreground reacquires a released wake lock.
+The page reopens the microphone after five seconds of exact digital zeros on a
+track that has carried nonzero samples. A track that starts silent stays open.
+If the audio context fails to resume within five seconds after capture permission
+is granted, the page releases the stalled capture and retries.
 Reconnection assumes the same reachable HTTPS origin, trusted certificate and
 pairing credential, plus an active browser capture permission. Firmware updates
 must include these files; browser eviction or revoked permission requires a new

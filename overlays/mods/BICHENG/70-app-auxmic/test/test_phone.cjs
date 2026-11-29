@@ -8,7 +8,7 @@ const html = fs.readFileSync(path.join(__dirname, '../root/usr/local/share/auxmi
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(script);
 const hooks = `globalThis.api = {
-  fetchTimed, failTransport, reconnectTransport, pollServiceVersion, sendChunk, stopCapture,
+  fetchTimed, failTransport, reconnectTransport, pollServiceVersion, sendChunk, startCapture, stopCapture,
   worklet: WORKLET_SOURCE,
   seed() {
     audioContext = { state: 'running', close: async () => {} };
@@ -22,10 +22,10 @@ const hooks = `globalThis.api = {
   stopped() { audioContext = null; lastTrack = null; wakeLock = null; session = null; autoStartEnabled = false; captureGeneration++; },
 };})();`;
 
-function fixture(fetcher) {
+function fixture(fetcher, browser = {}) {
   const timers = new Map();
   let timerId = 0;
-  const element = { textContent: '', getContext: () => ({}), classList: {} };
+  const element = { textContent: '', getContext: () => ({}), classList: { add() {} } };
   const context = vm.createContext({
     console, AbortController, TypeError, performance, Float32Array, Int16Array,
     navigator: { userAgent: 'test' },
@@ -34,6 +34,7 @@ function fixture(fetcher) {
     fetch: (...args) => fetcher(...args),
     setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: id => timers.delete(id),
+    ...browser,
   });
   context.window = context;
   vm.runInContext(script.slice(0, script.indexOf("  toggleButton.addEventListener('click'")) + hooks, context);
@@ -135,6 +136,55 @@ test('capture failure keeps the screen awake until the retry or a deliberate sto
   await api.stopCapture();
   assert.equal(api.state().wakeLock, null);
   assert.equal(timers.size, 0);
+});
+
+test('an audio context that never resumes releases the track and retries', async () => {
+  const tracks = [], sessionRequests = [];
+  let reachedResume, finishFirstResume, sessionRequested;
+  const firstResume = new Promise(resolve => { reachedResume = resolve; });
+  const firstSession = new Promise(resolve => { sessionRequested = resolve; });
+  const { api, timers } = fixture(async url => {
+    sessionRequests.push(url);
+    sessionRequested();
+    return response({ error: 'test ends at session creation' }, 400);
+  }, {
+    navigator: { userAgent: 'test', mediaDevices: { async getUserMedia() {
+      const track = { readyState: 'live', stop() { this.readyState = 'ended'; } };
+      tracks.push(track);
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    } } },
+    AudioWorkletNode: class {},
+    AudioContext: class {
+      sampleRate = 48000;
+      audioWorklet = {};
+      state = 'suspended';
+      async resume() {
+        if (tracks.length === 1) {
+          reachedResume();
+          await new Promise(resolve => { finishFirstResume = resolve; });
+        }
+        this.state = 'running';
+      }
+      async close() { this.state = 'closed'; }
+    },
+  });
+  const opening = api.startCapture();
+  await firstResume;
+  assert.equal(timers.size, 1, 'a stalled native resume must have a deadline');
+  assert.deepEqual(sessionRequests, []);
+  [...timers.values()][0]();
+  await opening;
+  assert.equal(tracks[0].readyState, 'ended');
+  assert.equal(api.state().audioContext, null);
+  assert.equal(timers.size, 1);
+  const [[retryID, retry]] = timers;
+  timers.delete(retryID);
+  retry();
+  await firstSession;
+  finishFirstResume();
+  await new Promise(setImmediate);
+  assert.equal(tracks.length, 2);
+  assert.deepEqual(sessionRequests, ['/v1/mic/session']);
 });
 
 test('worklet exposes frame gaps without merging samples across them', () => {
