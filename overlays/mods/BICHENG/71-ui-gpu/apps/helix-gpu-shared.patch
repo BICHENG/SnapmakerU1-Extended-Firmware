@@ -347,6 +347,32 @@ index 32a6290d..3d3bdf76 100644
          // Forward to the original backend flush
          if (self && self->m_original_flush_cb_for_color) {
              self->m_original_flush_cb_for_color(d, area, px_map);
+diff --git a/src/ui/gcode_preview_gate.cpp b/src/ui/gcode_preview_gate.cpp
+index 5807d52c..938031bb 100644
+--- a/src/ui/gcode_preview_gate.cpp
++++ b/src/ui/gcode_preview_gate.cpp
+@@ -136,6 +136,13 @@ PreviewGateInputs current_preview_gate_inputs(uint64_t bytes) {
+ }
+ 
+ PreviewGate preview_gate(uint64_t bytes, const char* log_tag) {
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++    // The shared renderer counts geometry before allocation and owns its CPU/GPU
++    // memory budget. Estimates for Helix's software index/ghost pass do not apply.
++    (void)bytes;
++    (void)log_tag;
++    return PreviewGate::Build;
++#else
+     const PreviewGateInputs in = current_preview_gate_inputs(bytes);
+     const PreviewGate gate = decide_preview_gate(bytes, in);
+     switch (gate) {
+@@ -157,6 +164,7 @@ PreviewGate preview_gate(uint64_t bytes, const char* log_tag) {
+         break;
+     }
+     return gate;
++#endif
+ }
+ 
+ RateRecord decide_rate_record(double mb_per_cpu_s, bool board_known, bool printing,
 diff --git a/src/ui/gcode_preview_setup.cpp b/src/ui/gcode_preview_setup.cpp
 index 731558f2..b4414016 100644
 --- a/src/ui/gcode_preview_setup.cpp

@@ -89,6 +89,12 @@ selection remains manual. No printhead marker is drawn. Klipper's file position
 describes queued commands, so within-layer highlighting is not an exact measure
 of executed motor motion. Polling faster does not remove that distinction.
 
+Helix passes the printer's raw G-code filename, rather than a 3MF display title,
+when the preview belongs to the active print. Its software streaming cost gate
+does not apply to U1's shared renderer: the library's counted CPU/GPU geometry
+budget below owns admission. This prevents stale software cost estimates from
+rejecting files before the native parser can inspect them.
+
 The parser no longer rejects a file at 500,000 segments, 20,000 layers or
 512 MiB of input. It streams a counting pass, allocates the required arrays
 once, then parses the geometry. File metadata and resulting counts must remain
