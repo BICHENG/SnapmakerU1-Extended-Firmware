@@ -7,8 +7,11 @@ const { test } = require('node:test');
 const html = fs.readFileSync(path.join(__dirname, '../root/usr/local/share/auxmic/phone.html'), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(script);
+const captureStart = script.indexOf('      const captureContext = audioContext;');
+const captureHandler = script.slice(captureStart,
+  script.indexOf('      captureNode.onprocessorerror', captureStart));
 const hooks = `globalThis.api = {
-  fetchTimed, failTransport, reconnectTransport, pollServiceVersion, sendChunk, startCapture, stopCapture,
+  fetchTimed, failTransport, reconnectTransport, pollServiceVersion, sendChunk, startCapture, stopCapture, monitorReceive,
   worklet: WORKLET_SOURCE,
   seed() {
     audioContext = { state: 'running', close: async () => {} };
@@ -16,8 +19,17 @@ const hooks = `globalThis.api = {
     wakeLock = { released: false, release: async () => {} };
     session = { token: 'old', status_url: '/old/status', chunk_url: '/old/chunk' };
     phoneRevision = 'loaded'; accepting = true;
+    captureProgressAt = performance.now();
   },
-  state: () => ({ session, sequence, transportFailed, audioContext, wakeLock, phoneRevision, reloadPending }),
+  stall(context) { audioContext = context; captureProgressAt = performance.now() - 5001; },
+  state: () => ({ session, sequence, transportFailed, audioContext, wakeLock, phoneRevision, reloadPending, captureProgressAt }),
+  installCapture(context) {
+    audioContext = context; captureNode = { port: {} };
+    const run = captureGeneration; let zeroFrames = null;
+    const packets = []; enqueue = packet => packets.push(packet);
+    ${captureHandler}
+    return { packets, deliver: data => captureNode.port.onmessage({ data }) };
+  },
   captureEndHandler: () => recoverCapture.bind(null, captureGeneration),
   stopped() { audioContext = null; lastTrack = null; wakeLock = null; session = null; autoStartEnabled = false; captureGeneration++; },
 };})();`;
@@ -84,6 +96,105 @@ test('request timeout covers a stalled response body', async () => {
   [...timers.values()][0]();
   await assert.rejects(request, /network/);
   assert.equal(timers.size, 0);
+});
+
+test('capture progressing recently does not reconnect or reopen the microphone', async () => {
+  let requests = 0;
+  const { api } = fixture(async () => { requests++; return response({ state: 'OPEN', sample_count: 12000 }); });
+  api.seed();
+  const before = api.state();
+  await api.monitorReceive(before.session);
+  assert.equal(requests, 1);
+  assert.equal(api.state().session, before.session);
+  assert.equal(api.state().audioContext, before.audioContext);
+});
+
+test('queued old messages cannot consume the resumed capture boundary', () => {
+  let now = 100;
+  const { api } = fixture(() => { throw Error('unexpected request'); }, { performance: { now: () => now } });
+  api.seed();
+  const context = { state: 'suspended', currentTime: 10 };
+  const capture = api.installCapture(context);
+  context.onstatechange();
+  now = 1000;
+  const block = frame => ({ frame, rate: 48000, samples: new Float32Array(12000).fill(0.25).buffer });
+  capture.deliver(block(456000));
+  assert.equal(api.state().captureProgressAt, 100, 'an old queued message is not fresh capture progress');
+  context.state = 'running';
+  context.onstatechange();
+  context.onstatechange();
+  capture.deliver(block(480000));
+  assert.equal(capture.packets.length, 0, 'the mixed boundary packet remains excluded');
+  capture.deliver(block(492000));
+  assert.equal(capture.packets.length, 1);
+  assert.equal(capture.packets[0].frame, 492000);
+  assert.equal(api.state().captureProgressAt, 1000);
+});
+
+test('a suspended capture resumes its existing context and session', async () => {
+  let requests = 0, resumes = 0;
+  const { api } = fixture(async () => { requests++; return response({ state: 'OPEN', sample_count: 12000 }); });
+  api.seed();
+  const context = { state: 'suspended', async resume() { resumes++; this.state = 'running'; } };
+  api.stall(context);
+  const before = api.state();
+  await api.monitorReceive(before.session);
+  assert.equal(resumes, 1);
+  assert.equal(requests, 0);
+  assert.equal(api.state().session, before.session);
+  assert.equal(api.state().audioContext, context);
+});
+
+test('a live context that no longer produces samples retries capture once', async () => {
+  const { api, timers } = fixture(() => { throw Error('stale capture must not poll or create a session'); });
+  api.seed();
+  api.stall({ state: 'running', close: async () => {} });
+  await api.monitorReceive(api.state().session);
+  assert.equal(api.state().audioContext, null);
+  assert.equal(api.state().session, null);
+  assert.equal(timers.size, 1);
+});
+
+test('resume rejection leaves one capture retry and no empty session', async () => {
+  const { api, timers } = fixture(() => { throw Error('rejected capture must not poll or create a session'); });
+  api.seed();
+  api.stall({ state: 'suspended', resume: async () => { throw Error('resume failed'); }, close: async () => {} });
+  await api.monitorReceive(api.state().session);
+  assert.equal(api.state().audioContext, null);
+  assert.equal(api.state().session, null);
+  assert.equal(timers.size, 1);
+});
+
+test('a late resume after Stop cannot resurrect the old session', async () => {
+  let finish;
+  const { api, timers } = fixture(() => { throw Error('stopped capture must not make requests'); });
+  api.seed();
+  api.stall({ state: 'suspended', resume: () => new Promise(resolve => { finish = resolve; }), close: async () => {} });
+  const monitor = api.monitorReceive(api.state().session);
+  await api.stopCapture();
+  finish();
+  await monitor;
+  assert.equal(api.state().session, null);
+  assert.equal(api.state().audioContext, null);
+  assert.equal(timers.size, 0);
+});
+
+test('a pending resume times out and its late result cannot recreate a session', async () => {
+  let finish;
+  const { api, timers } = fixture(() => { throw Error('timed-out capture must not make requests'); });
+  api.seed();
+  api.stall({ state: 'suspended', resume: () => new Promise(resolve => { finish = resolve; }), close: async () => {} });
+  const monitor = api.monitorReceive(api.state().session);
+  assert.equal(timers.size, 1);
+  [...timers.values()][0]();
+  await monitor;
+  assert.equal(api.state().session, null);
+  assert.equal(api.state().audioContext, null);
+  assert.equal(timers.size, 1);
+  finish();
+  await new Promise(setImmediate);
+  assert.equal(api.state().session, null);
+  assert.equal(timers.size, 1);
 });
 
 test('firmware page update preserves active capture and respects a deliberate stop', async () => {

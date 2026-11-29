@@ -85,7 +85,8 @@
   let historyColumn = null, nextColumn = 0;
   let stream = null, audioContext = null, sourceNode = null, analyserNode = null, captureNode = null, silentGain = null, wakeLock = null;
   let animationFrame = 0, rendering = false, session = null, sequence = 0, captureGeneration = 0, accepting = false, stopping = false, transportFailed = false, sampleRate = TARGET_RATE;
-  let sendQueue = [], sendPromise = null, lastTrack = null, frequencyData = null, receiveTimer = 0;
+  let sendQueue = [], sendPromise = null, lastTrack = null, frequencyData = null, receiveTimer = 0, captureProgressAt = 0;
+  let captureDiscardBeforeFrame = 0;
   let servicePollTimer = 0, retryTimer = 0, reloadPending = false;
   const PAIRING_KEY = 'auxmic-pairing-code';
   let phoneRevision = '', fullscreenOwned = false, starting = false, pendingStart = false, exitHandled = false, autoStartEnabled = true;
@@ -409,6 +410,16 @@
   }
   async function monitorReceive(currentSession) {
     if (!currentSession || currentSession !== session || transportFailed || stopping) return;
+    if (performance.now() - captureProgressAt > 5000) {
+      const context = audioContext, run = captureGeneration;
+      if (!context || context.state === 'running') { recoverCapture(run); return; }
+      try {
+        if (!(await resumeAudio(context))) { recoverCapture(run); return; }
+      } catch (_) { recoverCapture(run); return; }
+      if (run !== captureGeneration || currentSession !== session) return;
+      receiveTimer = setTimeout(() => { void monitorReceive(currentSession); }, 1000);
+      return;
+    }
     try {
       const state = await requestJson(currentSession.status_url, { headers: authHeaders(currentSession) });
       if (currentSession !== session) return;
@@ -456,9 +467,13 @@
     }
     const closing = audioContext;
     audioContext = null;
+    if (closing) closing.onstatechange = null;
     if (closing && closing.state !== 'closed') closing.close().catch(() => {});
   }
   async function resumeAudio(context) {
+    if (captureNode && context === audioContext && context.state !== 'running') {
+      captureDiscardBeforeFrame = Math.max(captureDiscardBeforeFrame, Math.ceil((context.currentTime + CHUNK_SECONDS) * sampleRate));
+    }
     let timer;
     const deadline = new Promise(resolve => { timer = window.setTimeout(() => resolve(false), 5000); });
     try {
@@ -512,8 +527,18 @@
       silentGain = audioContext.createGain(); silentGain.gain.value = 0;
       analyserNode.connect(silentGain); sourceNode.connect(captureNode).connect(silentGain).connect(audioContext.destination);
       let zeroFrames = null;
+      captureDiscardBeforeFrame = 0;
+      captureProgressAt = performance.now();
+      const captureContext = audioContext;
+      captureContext.onstatechange = () => {
+        if (run === captureGeneration && captureContext === audioContext) {
+          captureDiscardBeforeFrame = Math.max(captureDiscardBeforeFrame, Math.ceil((captureContext.currentTime + CHUNK_SECONDS) * sampleRate));
+        }
+      };
       captureNode.port.onmessage = ({ data }) => {
-        if (run !== captureGeneration || !accepting || transportFailed) return;
+        if (run !== captureGeneration || data.frame < captureDiscardBeforeFrame) return;
+        captureProgressAt = performance.now();
+        if (!accepting || transportFailed) return;
         const samples = new Float32Array(data.samples);
         if (samples.some(sample => sample !== 0)) {
           zeroFrames = 0;
