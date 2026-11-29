@@ -118,10 +118,26 @@ index d0779c54..2fcabe30 100644
  /**
   * @brief Set callback to be invoked when async file loading completes
 diff --git a/lv_conf.h b/lv_conf.h
-index ac058b97..f3f5686d 100644
+index ac058b97..2fbf7681 100644
 --- a/lv_conf.h
 +++ b/lv_conf.h
-@@ -303,7 +303,7 @@
+@@ -27,13 +27,12 @@
+  *====================*/
+ 
+ /*Color depth: 1 (I1), 8 (L8), 16 (RGB565), 24 (RGB888), 32 (XRGB8888)
+- * Constrained FBDEV devices (AD5M, CC1, K1/MIPS, AD5X, K2, Snapmaker U1)
++ * Constrained FBDEV devices (AD5M, CC1, K1/MIPS, AD5X, K2)
+  * use RGB565 to halve framebuffer and draw buffer memory.
+  * Pi (DRM) and desktop (SDL) stay at 32-bit ARGB8888. */
+ #if defined(HELIX_PLATFORM_AD5M) || defined(HELIX_PLATFORM_CC1) || \
+     defined(HELIX_PLATFORM_MIPS) || defined(HELIX_PLATFORM_K1) || \
+-    defined(HELIX_PLATFORM_K2) || \
+-    defined(HELIX_PLATFORM_SNAPMAKER_U1)
++    defined(HELIX_PLATFORM_K2)
+     #define LV_COLOR_DEPTH 16
+ #else
+     #define LV_COLOR_DEPTH 32
+@@ -303,7 +302,7 @@
   * so it is only reachable on the DRM+EGL presentation path.
   * LV_USE_NANOVG builds the vendored library; LV_USE_DRAW_NANOVG builds the
   * draw unit that uses it. The draw unit alone links with undefined nvg*. */
@@ -130,7 +146,7 @@ index ac058b97..f3f5686d 100644
      #define LV_USE_NANOVG       1
      #define LV_USE_DRAW_NANOVG  1
  #else
-@@ -325,6 +325,10 @@
+@@ -325,6 +324,10 @@
      #define LV_DRAW_TRANSFORM_USE_MATRIX 0
  #endif
  
@@ -141,7 +157,7 @@ index ac058b97..f3f5686d 100644
  #if LV_USE_DRAW_VG_LITE
      /* Enable VG-Lite custom external 'gpu_init()' function */
      #define LV_VG_LITE_USE_GPU_INIT 0
-@@ -969,7 +973,11 @@
+@@ -969,7 +972,11 @@
  /*Enable Vector Graphic APIs
   *Requires `LV_USE_MATRIX = 1`
   *DISABLED: Not using vector graphics - saves significant binary size */
@@ -356,10 +372,21 @@ index 731558f2..b4414016 100644
      return decide_preview_mode(config ? config->gcode_render_mode : -1,
                                 std::getenv("HELIX_GCODE_MODE") != nullptr,
 diff --git a/src/ui/print_preview_controller.cpp b/src/ui/print_preview_controller.cpp
-index 1ef99297..8c3f7dd6 100644
+index 1ef99297..daf17710 100644
 --- a/src/ui/print_preview_controller.cpp
 +++ b/src/ui/print_preview_controller.cpp
-@@ -53,6 +53,10 @@ void PrintPreviewController::attach_widgets(lv_obj_t* thumbnail, lv_obj_t* viewe
+@@ -43,6 +43,10 @@ PrintPreviewController::PrintPreviewController(std::string log_tag, PrinterState
+ 
+ PrintPreviewController::~PrintPreviewController() {
+     cancel_pending_load();
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++    if (lv_is_initialized())
++        detach_widgets();
++#endif
+ }
+ 
+ void PrintPreviewController::attach_widgets(lv_obj_t* thumbnail, lv_obj_t* viewer) {
+@@ -53,6 +57,10 @@ void PrintPreviewController::attach_widgets(lv_obj_t* thumbnail, lv_obj_t* viewe
  void PrintPreviewController::detach_widgets() {
      if (gcode_viewer_ && lv_obj_is_valid(gcode_viewer_)) {
          helix::ui::gcode_viewer_set_load_callback(gcode_viewer_, nullptr, nullptr);
@@ -370,7 +397,7 @@ index 1ef99297..8c3f7dd6 100644
      }
      gcode_viewer_ = nullptr;
      print_thumbnail_ = nullptr;
-@@ -209,6 +213,14 @@ void PrintPreviewController::load_file(const char* file_path, const std::string&
+@@ -209,6 +217,14 @@ void PrintPreviewController::load_file(const char* file_path, const std::string&
  
      // Start loading the file
      gcode_load_filename_ = print_filename;
@@ -385,7 +412,7 @@ index 1ef99297..8c3f7dd6 100644
      helix::ui::gcode_viewer_set_layer_index_sidecar(gcode_viewer_, std::move(layer_index_sidecar));
      helix::ui::gcode_viewer_load_file(gcode_viewer_, file_path);
  }
-@@ -281,7 +293,11 @@ void PrintPreviewController::on_viewer_loaded(lv_obj_t* viewer, void* user_data,
+@@ -281,7 +297,11 @@ void PrintPreviewController::on_viewer_loaded(lv_obj_t* viewer, void* user_data,
      // Show viewer if print is active or in terminal state (user can see
      // where print stopped). Only skip in Idle.
      if (self->lifecycle_.want_viewer()) {
@@ -397,11 +424,47 @@ index 1ef99297..8c3f7dd6 100644
      }
  
      // Force layout recalculation now that viewer is visible
+diff --git a/src/ui/ui_panel_print_status.cpp b/src/ui/ui_panel_print_status.cpp
+index 73645459..7122139c 100644
+--- a/src/ui/ui_panel_print_status.cpp
++++ b/src/ui/ui_panel_print_status.cpp
+@@ -968,6 +968,10 @@ void PrintStatusPanel::init_subjects() {
+ void PrintStatusPanel::deinit_subjects() {
+     if (!subjects_initialized_)
+         return;
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++    disarm_viewer_callbacks();
++    preview_.detach_widgets();
++#endif
+ 
+     // Tune overlay singleton handles its own cleanup via StaticPanelRegistry
+ 
+@@ -1481,6 +1485,9 @@ void PrintStatusPanel::disarm_viewer_callbacks() {
+     // The callback carries `this`; the viewer can outlive this panel.
+     if (gcode_viewer_ && lv_obj_is_valid(gcode_viewer_)) {
+         helix::ui::gcode_viewer_set_render_path_callback(gcode_viewer_, nullptr, nullptr);
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++        helix::ui::gcode_viewer_set_clear_callback(gcode_viewer_, nullptr, nullptr);
++#endif
+     }
+ }
+ 
 diff --git a/src/ui/ui_print_select_detail_view.cpp b/src/ui/ui_print_select_detail_view.cpp
-index 256fbcda..477c8ae2 100644
+index 256fbcda..e64a1adb 100644
 --- a/src/ui/ui_print_select_detail_view.cpp
 +++ b/src/ui/ui_print_select_detail_view.cpp
-@@ -2729,6 +2729,13 @@ void PrintSelectDetailView::begin_viewer_load(const std::string& path,
+@@ -350,6 +350,10 @@ lv_obj_t* PrintSelectDetailView::create(lv_obj_t* parent_screen) {
+     print_button_ = find_required(overlay_root_, "print_button", get_name());
+ 
+     // Find and configure G-code viewer widget
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++    if (auto* toggle = lv_obj_find_by_name(overlay_root_, "sliced_colors_toggle"))
++        lv_obj_delete(toggle); // The shared renderer owns its fixed tool palette.
++#endif
+     gcode_viewer_ = lv_obj_find_by_name(overlay_root_, "detail_gcode_viewer");
+     if (gcode_viewer_) {
+         spdlog::debug("[DetailView] G-code viewer widget found");
+@@ -2729,6 +2733,13 @@ void PrintSelectDetailView::begin_viewer_load(const std::string& path,
          },
          this);
      helix::ui::gcode_viewer_set_layer_index_sidecar(gcode_viewer_, std::move(layer_index_sidecar));
