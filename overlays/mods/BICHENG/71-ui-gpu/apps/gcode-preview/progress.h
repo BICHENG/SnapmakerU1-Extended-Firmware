@@ -9,6 +9,7 @@ typedef struct {
     JobState state;
     char filename[4096];
     uint64_t file_position,file_size;
+    uint32_t current_layer,total_layers;
 } PrintProgress;
 typedef struct ProgressClient ProgressClient;
 int progress_parse(const char *json,size_t length,PrintProgress *out);
