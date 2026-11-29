@@ -40,18 +40,54 @@
 (() => {
   'use strict';
   const TARGET_RATE = 48000, CHUNK_SECONDS = 0.25, MAX_QUEUE = 4, SPECTRUM_MIN_HZ = 20, SPECTRUM_MAX_HZ = 20000, SPECTRUM_MIN_DB = -100, SPECTRUM_MAX_DB = -20;
+  const WORKLET_SOURCE = `
+    class CaptureProcessor extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.chunkFrames = Math.round(sampleRate * ${CHUNK_SECONDS});
+        this.chunk = new Float32Array(this.chunkFrames);
+        this.used = 0;
+        this.nextFrame = 0;
+      }
+      process(inputs, outputs) {
+        const channel = inputs[0]?.[0];
+        if (channel) {
+          if (currentFrame !== this.nextFrame) this.used = 0;
+          let offset = 0;
+          while (offset < channel.length) {
+            if (!this.used) this.firstFrame = currentFrame + offset;
+            const count = Math.min(channel.length - offset, this.chunkFrames - this.used);
+            this.chunk.set(channel.subarray(offset, offset + count), this.used);
+            this.used += count;
+            offset += count;
+            if (this.used === this.chunkFrames) {
+              const samples = this.chunk.buffer;
+              this.port.postMessage({ samples, frame: this.firstFrame, rate: sampleRate }, [samples]);
+              this.chunk = new Float32Array(this.chunkFrames);
+              this.used = 0;
+            }
+          }
+          this.nextFrame = currentFrame + channel.length;
+        }
+        outputs[0]?.[0]?.fill(0);
+        return true;
+      }
+    }
+    registerProcessor('phone-mic-capture', CaptureProcessor);
+  `;
   const connectionElement = document.getElementById('connection'), statusElement = document.getElementById('status');
   const spectrumCanvas = document.getElementById('spectrum');
   const pairingPanel = document.getElementById('pairing'), pairingInput = document.getElementById('pairing-code'), pairingApplyButton = document.getElementById('pairing-apply'), toggleButton = document.getElementById('toggle');
   const spectrumContext = spectrumCanvas.getContext('2d');
+  const historyCanvas = document.createElement('canvas');
+  const historyContext = historyCanvas.getContext('2d');
+  let historyColumn = null, nextColumn = 0;
   let stream = null, audioContext = null, sourceNode = null, analyserNode = null, captureNode = null, silentGain = null, wakeLock = null;
   let animationFrame = 0, rendering = false, session = null, sequence = 0, captureGeneration = 0, accepting = false, stopping = false, transportFailed = false, sampleRate = TARGET_RATE;
-  let sendQueue = [], sendPromise = null, lastTrack = null, frequencyData = null, receiveTimer = 0, spectrogramData = null, spectrogramImage = null, spectrogramWidth = 0, spectrogramHeight = 0;
-  let servicePollTimer = 0, reloadTimer = 0, retryTimer = 0, reloadPending = false;
-  const AUTO_START_KEY = 'auxmic-auto-start', PAIRING_KEY = 'auxmic-pairing-code';
-  function readAutoStart() { try { return localStorage.getItem(AUTO_START_KEY) === '1'; } catch (_) { return false; } }
-  function rememberAutoStart() { try { localStorage.setItem(AUTO_START_KEY, '1'); } catch (_) {} }
-  let serviceInstance = '', phoneRevision = '', fullscreenOwned = false, starting = false, pendingStart = false, exitHandled = false, autoStartEnabled = true;
+  let sendQueue = [], sendPromise = null, lastTrack = null, frequencyData = null, receiveTimer = 0;
+  let servicePollTimer = 0, retryTimer = 0, reloadPending = false;
+  const PAIRING_KEY = 'auxmic-pairing-code';
+  let phoneRevision = '', fullscreenOwned = false, starting = false, pendingStart = false, exitHandled = false, autoStartEnabled = true;
 
   function enterCaptureFullscreen() {
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
@@ -98,19 +134,17 @@
     setButtons(false);
     showConnection('服务已更新');
     showStatus('正在刷新');
-    reloadTimer = window.setTimeout(() => window.location.reload(), 250);
+    window.setTimeout(() => window.location.reload(), 250);
   }
   async function pollServiceVersion() {
     if (reloadPending) return;
     try {
-      const response = await fetchTimed(`/v1/status?_=${Date.now()}`, { cache: 'no-store', headers: { Accept: 'application/json' } }, 2000);
+      const { response, value } = await fetchTimed(`/v1/status?_=${Date.now()}`, { cache: 'no-store', headers: { Accept: 'application/json' } }, 2000);
       if (response.ok) {
-        const value = await response.json().catch(() => ({}));
-        const nextInstance = String(value.instance_id || '');
         const nextRevision = String(value.phone_revision || response.headers.get('X-Phone-Revision') || '');
-        if (phoneRevision && nextRevision && nextRevision !== phoneRevision && !session && !starting) return schedulePageReload();
-        if (nextInstance) serviceInstance = nextInstance;
-        if (nextRevision) phoneRevision = nextRevision;
+        if (phoneRevision && nextRevision && nextRevision !== phoneRevision
+            && !audioContext && !lastTrack && !starting && autoStartEnabled) return schedulePageReload();
+        if (!phoneRevision && nextRevision) phoneRevision = nextRevision;
       }
     } catch (_) {}
     if (!reloadPending) servicePollTimer = window.setTimeout(() => { void pollServiceVersion(); }, 5000);
@@ -144,16 +178,20 @@
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetch(url, { ...options, signal: controller.signal });
+      const response = await fetch(url, { ...options, signal: controller.signal });
+      const body = await response.text();
+      let value = {};
+      try { value = JSON.parse(body); } catch (_) {}
+      return { response, value };
     } catch (error) {
-      if (error?.name === 'AbortError') throw new Error('network');
+      if (error?.name === 'AbortError' || error instanceof TypeError) throw new Error('network');
       throw error;
     } finally {
       clearTimeout(timer);
     }
   }
   async function requestJson(url, options = {}, timeoutMs = 5000) {
-    const response = await fetchTimed(url, options, timeoutMs), value = await response.json().catch(() => ({}));
+    const { response, value } = await fetchTimed(url, options, timeoutMs);
     if (!response.ok) { const error = new Error(value.error || `request failed (${response.status})`); error.status = response.status; error.details = value.details; throw error; }
     return value;
   }
@@ -186,11 +224,19 @@
     return created;
   }
   function toPcm(values) { const pcm = new Int16Array(values.length); for (let i = 0; i < values.length; i++) { const value = Math.max(-1, Math.min(1, values[i])); pcm[i] = value < 0 ? Math.round(value * 32768) : Math.round(value * 32767); } return pcm; }
-  async function sendChunk(values) {
+  async function sendChunk(packet) {
     if (!session || transportFailed) return;
-    const currentSession = session, pcm = toPcm(values), chunkSequence = sequence;
-    const response = await fetchTimed(currentSession.chunk_url, { method: 'POST', headers: { ...authHeaders(currentSession), 'Content-Type': 'application/octet-stream', 'X-Seq': String(chunkSequence), 'X-Sample-Count': String(pcm.length), 'X-Sample-Rate': String(sampleRate), 'X-Channels': '1' }, body: pcm.buffer }, 5000);
-    const value = await response.json().catch(() => ({}));
+    const currentSession = session, pcm = toPcm(packet.samples), chunkSequence = sequence;
+    const headers = {
+      ...authHeaders(currentSession), 'Content-Type': 'application/octet-stream',
+      'X-Seq': String(chunkSequence), 'X-Sample-Count': String(pcm.length),
+      'X-Sample-Rate': String(sampleRate), 'X-Channels': '1',
+      'X-Capture-Frame': String(packet.frame), 'X-Capture-Rate': String(packet.rate),
+      'X-Capture-Context-Us': String(packet.contextUs), 'X-Capture-Client-Us': String(packet.clientUs),
+      'X-Capture-Queue-Us': String(Math.round(performance.now() * 1000) - packet.clientUs),
+    };
+    const { response, value } = await fetchTimed(currentSession.chunk_url, { method: 'POST', headers, body: pcm.buffer });
+    if (currentSession !== session || transportFailed) return;
     if (!response.ok) {
       const error = new Error(value.error || 'network'); error.status = response.status; throw error;
     }
@@ -204,15 +250,43 @@
   function shouldRetry(error) { return error?.message === 'network' || error?.status === 401 || error?.status === 404 || error?.status === 409; }
   function failTransport(error) {
     if (transportFailed) return;
-    transportFailed = true; accepting = false; sendQueue.length = 0; disconnectAudio(); setButtons(false); showConnection('已断开'); showStatus(friendlyError(error));
+    transportFailed = true; sendQueue.length = 0; stopReceiveMonitor();
     session = null;
-    if (autoStartEnabled && !reloadPending && shouldRetry(error)) scheduleCaptureRetry();
+    if (autoStartEnabled && !reloadPending && shouldRetry(error) && lastTrack?.readyState === 'live') {
+      showConnection('正在重连'); showStatus('麦克风保持采集');
+      scheduleCaptureRetry();
+    } else {
+      accepting = false; disconnectAudio(); setButtons(false);
+      showConnection('已断开'); showStatus(friendlyError(error));
+    }
+  }
+  async function reconnectTransport() {
+    if (starting || stopping || !audioContext || !lastTrack || !autoStartEnabled) return;
+    starting = true;
+    const run = captureGeneration;
+    try {
+      const trackSettings = lastTrack.getSettings ? lastTrack.getSettings() : {};
+      const created = await createSession(trackSettings, readCaptureSettings(lastTrack, trackSettings, sampleRate), sampleRate);
+      if (run !== captureGeneration || stopping || !autoStartEnabled) { void stopSessionRemote(created); return; }
+      session = created; sequence = 0; transportFailed = false; accepting = true;
+      showStatus('正在采集'); void monitorReceive(session);
+    } catch (error) {
+      if (run !== captureGeneration || stopping) return;
+      showStatus(friendlyError(error));
+      if (shouldRetry(error)) scheduleCaptureRetry();
+      else { accepting = false; disconnectAudio(); setButtons(false); }
+    } finally {
+      if (run === captureGeneration) starting = false;
+    }
   }
   function scheduleCaptureRetry(delayMs = 3000) {
     if (retryTimer || reloadPending || stopping || !autoStartEnabled) return;
     retryTimer = window.setTimeout(() => {
       retryTimer = 0;
-      if (!document.hidden && autoStartEnabled && !reloadPending && !session && !audioContext && !starting) void startCapture();
+      if (document.hidden || !autoStartEnabled || reloadPending || session || starting) return;
+      if (sendPromise) { scheduleCaptureRetry(300); return; }
+      if (audioContext) void reconnectTransport();
+      else void startCapture();
     }, delayMs);
   }
   function enqueue(values) { if (!accepting || transportFailed) return; if (sendQueue.length >= MAX_QUEUE) { failTransport(new Error('network')); return; } sendQueue.push(values); drainQueue(); }
@@ -230,9 +304,8 @@
     context.setTransform(scale, 0, 0, scale, 0, 0);
     return { width, height, scale, pixelWidth, pixelHeight };
   }
-  function drawGrid(context, width, height) { const style = getComputedStyle(document.documentElement); context.fillStyle = style.getPropertyValue('--plot').trim(); context.fillRect(0, 0, width, height); context.strokeStyle = style.getPropertyValue('--plot-grid').trim(); context.lineWidth = 1; context.beginPath(); for (let i = 1; i < 4; i++) { const y = Math.round(height * i / 4) + .5; context.moveTo(0, y); context.lineTo(width, y); } for (let i = 1; i < 8; i++) { const x = Math.round(width * i / 8) + .5; context.moveTo(x, 0); context.lineTo(x, height); } context.stroke(); }
   function spectrogramColor(db) { const level = Math.max(0, Math.min(1, (db - SPECTRUM_MIN_DB) / (SPECTRUM_MAX_DB - SPECTRUM_MIN_DB))); return [Math.round(Math.max(0, level - .5) * 510), Math.round(Math.max(0, level - .25) * 340), Math.round(Math.min(1, .15 + level * 1.25) * 255)]; }
-  function drawSpectrum() {
+  function drawSpectrum(appendColumn = false) {
     const { width, height, scale } = resizeCanvas(spectrumCanvas, spectrumContext);
     const style = getComputedStyle(document.documentElement);
     const left = 42, right = 8, top = 8, bottom = 24;
@@ -241,32 +314,38 @@
     const pixelPlotWidth = Math.max(1, Math.round(plotWidth * scale));
     const pixelPlotHeight = Math.max(1, Math.round(plotHeight * scale));
     const logSpan = Math.log10(SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ);
-    if (pixelPlotWidth !== spectrogramWidth || pixelPlotHeight !== spectrogramHeight) {
-      spectrogramWidth = pixelPlotWidth;
-      spectrogramHeight = pixelPlotHeight;
-      spectrogramData = new Uint8ClampedArray(pixelPlotWidth * pixelPlotHeight * 4);
-      spectrogramImage = new ImageData(spectrogramData, pixelPlotWidth, pixelPlotHeight);
+    if (!historyColumn || pixelPlotWidth !== historyCanvas.width || pixelPlotHeight !== historyCanvas.height) {
+      historyCanvas.width = pixelPlotWidth;
+      historyCanvas.height = pixelPlotHeight;
+      historyColumn = historyContext.createImageData(1, pixelPlotHeight);
+      nextColumn = 0;
     }
-    if (spectrogramData && frequencyData?.length) {
+    if (appendColumn && frequencyData?.length) {
       const nyquist = sampleRate / 2;
-      for (let y = 0; y < pixelPlotHeight; y++) {
-        const row = y * pixelPlotWidth * 4;
-        spectrogramData.copyWithin(row, row + 4, row + pixelPlotWidth * 4);
-      }
+      const pixels = historyColumn.data;
       for (let y = 0; y < pixelPlotHeight; y++) {
         const hz = SPECTRUM_MAX_HZ * Math.pow(SPECTRUM_MIN_HZ / SPECTRUM_MAX_HZ, y / Math.max(1, pixelPlotHeight - 1));
         const index = Math.min(frequencyData.length - 1, Math.max(0, Math.floor(hz / nyquist * frequencyData.length)));
         const [r, g, b] = spectrogramColor(frequencyData[index]);
-        const offset = (y * pixelPlotWidth + pixelPlotWidth - 1) * 4;
-        spectrogramData[offset] = r;
-        spectrogramData[offset + 1] = g;
-        spectrogramData[offset + 2] = b;
-        spectrogramData[offset + 3] = 255;
+        const offset = y * 4;
+        pixels[offset] = r;
+        pixels[offset + 1] = g;
+        pixels[offset + 2] = b;
+        pixels[offset + 3] = 255;
       }
+      historyContext.putImageData(historyColumn, nextColumn, 0);
+      nextColumn = (nextColumn + 1) % pixelPlotWidth;
     }
     spectrumContext.fillStyle = style.getPropertyValue('--plot').trim();
     spectrumContext.fillRect(0, 0, width, height);
-    if (spectrogramImage) spectrumContext.putImageData(spectrogramImage, Math.round(left * scale), Math.round(top * scale));
+    const tail = pixelPlotWidth - nextColumn;
+    const tailWidth = plotWidth * tail / pixelPlotWidth;
+    spectrumContext.drawImage(historyCanvas, nextColumn, 0, tail, pixelPlotHeight,
+      left, top, tailWidth, plotHeight);
+    if (nextColumn) {
+      spectrumContext.drawImage(historyCanvas, 0, 0, nextColumn, pixelPlotHeight,
+        left + tailWidth, top, plotWidth - tailWidth, plotHeight);
+    }
     spectrumContext.strokeStyle = style.getPropertyValue('--plot-grid').trim();
     spectrumContext.fillStyle = style.getPropertyValue('--muted').trim();
     spectrumContext.lineWidth = 1 / scale;
@@ -285,24 +364,44 @@
     spectrumContext.textAlign = 'right';
     spectrumContext.fillText('时间', width - right, height - 7);
   }
-  function render() { if (analyserNode) { if (!frequencyData || frequencyData.length !== analyserNode.frequencyBinCount) frequencyData = new Float32Array(analyserNode.frequencyBinCount); analyserNode.getFloatFrequencyData(frequencyData); } drawSpectrum(); animationFrame = requestAnimationFrame(render); }
+  function render() {
+    if (analyserNode) {
+      if (!frequencyData || frequencyData.length !== analyserNode.frequencyBinCount) {
+        frequencyData = new Float32Array(analyserNode.frequencyBinCount);
+      }
+      analyserNode.getFloatFrequencyData(frequencyData);
+    }
+    drawSpectrum(true);
+    animationFrame = requestAnimationFrame(render);
+  }
   function beginRender() { if (rendering) return; rendering = true; render(); }
   function stopReceiveMonitor() { if (receiveTimer) clearTimeout(receiveTimer); receiveTimer = 0; }
+  async function acquireWakeLock() {
+    if (!audioContext || !autoStartEnabled || document.hidden || (wakeLock && !wakeLock.released)) return;
+    try {
+      const acquired = await navigator.wakeLock?.request('screen');
+      if (!audioContext || !autoStartEnabled || document.hidden) { await acquired?.release(); return; }
+      wakeLock = acquired;
+    } catch (_) {}
+  }
   async function monitorReceive(currentSession) {
     if (!currentSession || currentSession !== session || transportFailed || stopping) return;
     try {
       const state = await requestJson(currentSession.status_url, { headers: authHeaders(currentSession) });
       if (currentSession !== session) return;
-      const receivedAt = Date.parse(state.last_received_utc || '');
-      const startedAt = Date.parse(state.last_activity_utc || state.created_utc || '');
-      const age = Number.isFinite(receivedAt) ? Date.now() - receivedAt : Number.isFinite(startedAt) ? Date.now() - startedAt : Infinity;
+      const received = Number(state.sample_count) || 0, now = performance.now();
+      if (currentSession.receivedSamples !== received) {
+        currentSession.receivedSamples = received;
+        currentSession.progressAt = now;
+      }
+      const age = now - currentSession.progressAt;
       if (state.state !== 'OPEN') { const error = new Error('session ended'); error.status = 409; throw error; }
-      if (!state.last_received_utc && age <= 10000) {
+      if (!received && age <= 10000) {
         showConnection(`传输中 · ${formatRate(sampleRate)} · 等待首块`);
       } else if (age > 5000) {
         throw new Error('network');
       }
-      if (state.last_received_utc) showConnection(age > 1500 ? `传输中 · ${formatRate(sampleRate)} · 等待接收` : `传输中 · ${formatRate(sampleRate)} · 接收 ${formatReceiveRate(Number(state.receive_rate_bps) || 0)}`);
+      if (received) showConnection(age > 1500 ? `传输中 · ${formatRate(sampleRate)} · 等待接收` : `传输中 · ${formatRate(sampleRate)} · 接收 ${formatReceiveRate(Number(state.receive_rate_bps) || 0)}`);
     } catch (error) {
       if (currentSession === session) failTransport(error);
       return;
@@ -346,18 +445,23 @@
 
       analyserNode = audioContext.createAnalyser(); analyserNode.fftSize = 2048; analyserNode.minDecibels = SPECTRUM_MIN_DB; analyserNode.maxDecibels = SPECTRUM_MAX_DB; analyserNode.smoothingTimeConstant = .72;
       sourceNode = audioContext.createMediaStreamSource(stream); sourceNode.connect(analyserNode);
-      const workletSource = `class CaptureProcessor extends AudioWorkletProcessor { constructor() { super(); this.pending = []; this.target = Math.max(256, Math.round(sampleRate * ${CHUNK_SECONDS})); } process(inputs, outputs) { const channel = inputs[0] && inputs[0][0]; if (channel) { for (let i = 0; i < channel.length; i++) this.pending.push(channel[i]); while (this.pending.length >= this.target) { const part = this.pending.splice(0, this.target); const data = new Float32Array(part); this.port.postMessage(data.buffer, [data.buffer]); } } const output = outputs[0] && outputs[0][0]; if (output) output.fill(0); return true; } } registerProcessor('phone-mic-capture', CaptureProcessor);`;
-      const moduleUrl = URL.createObjectURL(new Blob([workletSource], { type: 'application/javascript' }));
+      const moduleUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }));
       try { await audioContext.audioWorklet.addModule(moduleUrl); } finally { URL.revokeObjectURL(moduleUrl); }
       if (run !== captureGeneration) { disconnectAudio(); return; }
       captureNode = new AudioWorkletNode(audioContext, 'phone-mic-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
       silentGain = audioContext.createGain(); silentGain.gain.value = 0;
       analyserNode.connect(silentGain); sourceNode.connect(captureNode).connect(silentGain).connect(audioContext.destination);
-      captureNode.port.onmessage = event => { if (!accepting) return; enqueue(new Float32Array(event.data)); };
+      captureNode.port.onmessage = ({ data }) => {
+        if (!accepting || transportFailed) return;
+        enqueue({
+          ...data, samples: new Float32Array(data.samples),
+          clientUs: Math.round(performance.now() * 1000),
+          contextUs: Math.round(audioContext.currentTime * 1e6),
+        });
+      };
       captureNode.onprocessorerror = () => failTransport(new Error('采集被中断，请重试'));
       accepting = true; setButtons(true); showConnection(`${connectedText('传输中')} · 等待接收`); showStatus('正在采集'); void monitorReceive(session);
-      rememberAutoStart();
-      try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (_) {}
+      await acquireWakeLock();
       if (run !== captureGeneration || !accepting) { disconnectAudio(); return; }
       beginRender();
     } catch (error) {
@@ -380,9 +484,9 @@
   }
   async function onVisibilityChange() {
     if (document.hidden) return;
-    void pollServiceVersion();
-    if (!audioContext && autoStartEnabled) scheduleCaptureRetry(0);
+    if (!session && autoStartEnabled) scheduleCaptureRetry(0);
     if (!audioContext || !accepting) return;
+    await acquireWakeLock();
     try {
       if (audioContext.state !== 'running') await audioContext.resume();
       if (lastTrack && lastTrack.readyState !== 'live') failTransport(new Error('采集被中断，请重试'));

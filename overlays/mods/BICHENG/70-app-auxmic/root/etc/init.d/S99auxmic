@@ -50,7 +50,8 @@ start() {
     start-stop-daemon -S -b -m -q -p "$PIDFILE" -c lava:audio \
         -x "$SUPERVISOR" -- --retry 3 --syslog \
         /usr/bin/python3 "$PROGRAM" \
-        --host 0.0.0.0 --config-dir "$CONFIG_DIR" || return 1
+        --host 0.0.0.0 --config-dir "$CONFIG_DIR" \
+        --input-tap /run/auxmic-input.sock || return 1
     attempt=0
     while [ "$attempt" -lt 15 ]; do
         if pid_alive && healthy; then

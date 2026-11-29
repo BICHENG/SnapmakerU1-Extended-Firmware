@@ -1,9 +1,12 @@
 """Run with python -m unittest discover -s <this directory> -v."""
 import ctypes
 import json
+import os
 from pathlib import Path
+import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -103,6 +106,35 @@ class BufferTests(unittest.TestCase):
             self.push(struct.pack("<h", 1234) * 12000)
             self.assertEqual(self.mic.next_block(), bytes(960))
 
+    def test_capture_health_distinguishes_input_from_padding(self):
+        self.mic.next_block()
+        self.assertEqual(self.mic.registry()["received_frames"], 0)
+        self.assertEqual(self.mic.registry()["padded_frames"], 480)
+        self.push(struct.pack("<h", 123) * 48000)
+        for _ in range(100):
+            self.mic.next_block()
+        self.mic.next_block()
+        self.mic.next_block()
+        status = self.mic.registry()
+        self.assertEqual(status["received_frames"], 48000)
+        self.assertEqual(status["received_chunks"], 1)
+        self.assertEqual(status["underrun_frames"], 480)
+        self.assertEqual(status["padded_frames"], 1440)
+        self.assertFalse(status["primed"])
+
+    def test_capture_settings_exclude_device_ids_and_credentials(self):
+        self.mic.create({"replace_existing": True,
+            "track_settings": {"sampleRate": 48000, "echoCancellation": False,
+                               "deviceId": "private-device"},
+            "capture_settings": {"dsp": {"noiseSuppression": "unreported"}},
+            "pairing": "private-pairing"})
+        status = self.mic.registry()
+        self.assertEqual(status["track_settings"],
+                         {"sampleRate": 48000, "echoCancellation": False})
+        self.assertEqual(status["capture_settings"]["dsp"]["noiseSuppression"],
+                         "unreported")
+        self.assertNotIn("private", json.dumps(status))
+
     def test_measured_network_jitter_preserves_a_continuous_signal(self):
         arrivals = [1.609, 1.828, 2.093, 2.328, 2.625, 3.000, 3.062, 3.343,
                     3.578, 3.875, 4.078, 4.343, 4.593, 4.843, 5.093, 5.484,
@@ -194,8 +226,9 @@ class HttpTests(unittest.TestCase):
             body = json.dumps(body).encode()
             request_headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.base + path, body, request_headers)
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(request, timeout=3) as response:
+            with local.open(request, timeout=3) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             return error.code, error.read()
@@ -238,6 +271,51 @@ class HttpTests(unittest.TestCase):
         code, body = self.request("/")
         self.assertEqual(code, 200)
         self.assertEqual(body, self.page.read_bytes())
+
+    @unittest.skipUnless(os.name == "posix", "Unix datagram input recording")
+    def test_input_tap_preserves_accepted_pcm_and_source_timing(self):
+        session = self.create()
+        payload = struct.pack("<h", 1234) * 12000
+        headers = {
+            "X-Seq": "0", "X-Sample-Count": "12000",
+            "X-Sample-Rate": "48000", "X-Channels": "1",
+            "X-Capture-Frame": "48000", "X-Capture-Rate": "48000",
+            "X-Capture-Client-Us": "1720000", "X-Capture-Context-Us": "1250000",
+            "X-Capture-Queue-Us": "120",
+        }
+        with tempfile.TemporaryDirectory() as directory, socket.socket(
+                socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            address = Path(directory) / "input.sock"
+            receiver.bind(str(address))
+            receiver.settimeout(1)
+            tap = auxmic.InputTap(address)
+            try:
+                self.mic.input_tap = tap
+                path = session["chunk_url"]
+                code, _ = self.request(path, payload, "wrong", dict(headers))
+                self.assertEqual(code, 401)
+                before = time.monotonic()
+                code, _ = self.request(path, payload, session["token"], dict(headers))
+                self.assertEqual(code, 200)
+                header, pcm = receiver.recv(96000 + 1024).split(b"\n", 1)
+                meta = json.loads(header)
+                self.assertEqual(pcm, payload)
+                self.assertEqual(meta["session_id"], session["session_id"])
+                self.assertEqual(meta["seq"], 0)
+                self.assertEqual(meta["samples"], 12000)
+                self.assertGreaterEqual(meta["received_monotonic"], before)
+                self.assertLessEqual(meta["received_monotonic"], time.monotonic())
+                self.assertEqual(meta["capture"], {
+                    "frame": 48000, "rate": 48000, "client_us": 1720000,
+                    "context_us": 1250000, "queue_us": 120,
+                })
+                receiver.close()
+                headers["X-Seq"] = "1"
+                code, _ = self.request(path, payload, session["token"], dict(headers))
+                self.assertEqual(code, 200)
+            finally:
+                self.mic.input_tap = None
+                tap.close()
 
     def test_idle_session_is_expired_without_client_requests(self):
         self.mic.idle_timeout_s = 0.05
