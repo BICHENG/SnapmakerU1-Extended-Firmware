@@ -116,21 +116,25 @@
     if (servicePollTimer) clearTimeout(servicePollTimer);
     servicePollTimer = 0;
   }
-  function releaseForReload() {
+  function resetCapture({ keepDisplay = false } = {}) {
+    const previousSession = session;
     captureGeneration++;
     starting = false;
-    accepting = false;
+    pendingStart = false;
     transportFailed = true;
-    exitHandled = true;
     session = null;
     sendQueue.length = 0;
-    disconnectAudio();
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = 0;
+    disconnectAudio({ keepDisplay });
+    return previousSession;
   }
   function schedulePageReload() {
     if (reloadPending) return;
     reloadPending = true;
     stopServicePoll();
-    releaseForReload();
+    exitHandled = true;
+    resetCapture();
     setButtons(false);
     showConnection('服务已更新');
     showStatus('正在刷新');
@@ -143,7 +147,7 @@
       if (response.ok) {
         const nextRevision = String(value.phone_revision || response.headers.get('X-Phone-Revision') || '');
         if (phoneRevision && nextRevision && nextRevision !== phoneRevision
-            && !audioContext && !lastTrack && !starting && autoStartEnabled) return schedulePageReload();
+            && !audioContext && !lastTrack && !starting && !retryTimer && autoStartEnabled) return schedulePageReload();
         if (!phoneRevision && nextRevision) phoneRevision = nextRevision;
       }
     } catch (_) {}
@@ -173,7 +177,17 @@
   function hidePairing() { pairingPanel.classList.add('is-hidden'); }
   async function stopSessionRemote(currentSession) { if (!currentSession || !currentSession.stop_url || !currentSession.token) return; try { await requestJson(currentSession.stop_url, { method: 'POST', headers: { ...authHeaders(currentSession), 'Content-Type': 'application/json' }, body: '{}' }); } catch (_) {} }
   function sendStopBeacon() { const currentSession = session; if (!currentSession || !currentSession.stop_url || !currentSession.token) return; try { navigator.sendBeacon(currentSession.stop_url, new Blob([JSON.stringify({ token: currentSession.token })], { type: 'application/json' })); } catch (_) {} }
-  async function stopCapture() { if (stopping) return; stopping = true; autoStartEnabled = false; captureGeneration++; starting = false; accepting = false; const currentSession = session; session = null; sendQueue.length = 0; disconnectAudio(); setButtons(false); showConnection('已停止'); showStatus('已停止'); await stopSessionRemote(currentSession); stopping = false; }
+  async function stopCapture() {
+    if (stopping) return;
+    stopping = true;
+    autoStartEnabled = false;
+    const previousSession = resetCapture();
+    setButtons(false);
+    showConnection('已停止');
+    showStatus('已停止');
+    await stopSessionRemote(previousSession);
+    stopping = false;
+  }
   async function fetchTimed(url, options = {}, timeoutMs = 5000) {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -288,6 +302,14 @@
       if (audioContext) void reconnectTransport();
       else void startCapture();
     }, delayMs);
+  }
+  function recoverCapture(run) {
+    if (run !== captureGeneration || stopping || reloadPending || !autoStartEnabled) return;
+    const previousSession = resetCapture({ keepDisplay: true });
+    void stopSessionRemote(previousSession);
+    showConnection('正在恢复采集');
+    showStatus('正在重新连接麦克风');
+    scheduleCaptureRetry();
   }
   function enqueue(values) { if (!accepting || transportFailed) return; if (sendQueue.length >= MAX_QUEUE) { failTransport(new Error('network')); return; } sendQueue.push(values); drainQueue(); }
   function resizeCanvas(canvas, context) {
@@ -408,9 +430,35 @@
     }
     receiveTimer = setTimeout(() => { void monitorReceive(currentSession); }, 500);
   }
-  function disconnectAudio() { accepting = false; releaseCaptureFullscreen(); stopReceiveMonitor(); if (animationFrame) cancelAnimationFrame(animationFrame); animationFrame = 0; rendering = false; if (captureNode) { captureNode.port.onmessage = null; captureNode.port.onmessageerror = null; captureNode.port.close(); captureNode.disconnect(); } sourceNode?.disconnect(); analyserNode?.disconnect(); silentGain?.disconnect(); if (lastTrack) lastTrack.onended = null; stream?.getTracks().forEach(track => track.stop()); stream = null; sourceNode = null; analyserNode = null; captureNode = null; silentGain = null; lastTrack = null; if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; } const closing = audioContext; audioContext = null; if (closing && closing.state !== 'closed') closing.close().catch(() => {}); }
+  function disconnectAudio({ keepDisplay = false } = {}) {
+    accepting = false;
+    stopReceiveMonitor();
+    if (animationFrame) cancelAnimationFrame(animationFrame);
+    animationFrame = 0;
+    rendering = false;
+    if (captureNode) {
+      captureNode.onprocessorerror = null;
+      captureNode.port.onmessage = null;
+      captureNode.port.close();
+      captureNode.disconnect();
+    }
+    sourceNode?.disconnect();
+    analyserNode?.disconnect();
+    silentGain?.disconnect();
+    if (lastTrack) lastTrack.onended = null;
+    stream?.getTracks().forEach(track => track.stop());
+    stream = sourceNode = analyserNode = captureNode = silentGain = lastTrack = null;
+    if (!keepDisplay) {
+      releaseCaptureFullscreen();
+      if (wakeLock) wakeLock.release().catch(() => {});
+      wakeLock = null;
+    }
+    const closing = audioContext;
+    audioContext = null;
+    if (closing && closing.state !== 'closed') closing.close().catch(() => {});
+  }
   async function startCapture() {
-    if ((session && !transportFailed) || audioContext || stopping || sendPromise) return;
+    if (!autoStartEnabled || (session && !transportFailed) || audioContext || stopping || sendPromise) return;
     if (starting) { pendingStart = true; return; }
     if (!pairingCode()) { if (pairingPanel.classList.contains('is-hidden')) revealPairing('请输入配对码'); return; }
     hidePairing();
@@ -420,34 +468,36 @@
     setButtons(true); transportFailed = false; stopping = false; sendQueue.length = 0; showConnection('正在连接'); showStatus('正在连接');
     try {
       if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) throw new Error('当前浏览器不支持采集');
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, sampleRate: { ideal: TARGET_RATE }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-      if (run !== captureGeneration) { stream.getTracks().forEach(track => track.stop()); stream = null; return; }
+      const acquiredStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, sampleRate: { ideal: TARGET_RATE }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      if (run !== captureGeneration) { acquiredStream.getTracks().forEach(track => track.stop()); return; }
+      stream = acquiredStream;
       lastTrack = stream.getAudioTracks()[0];
       if (!lastTrack) throw new Error('没有找到麦克风');
       showConnection(connectedText('麦克风已连接'));
-      lastTrack.onended = () => { if (accepting) failTransport(new Error('采集被中断，请重试')); };
+      lastTrack.onended = () => recoverCapture(run);
       const trackSettings = lastTrack.getSettings ? lastTrack.getSettings() : {};
       try { audioContext = new AudioContext({ sampleRate: TARGET_RATE, latencyHint: 'interactive' }); }
       catch (_) { audioContext = new AudioContext({ latencyHint: 'interactive' }); }
       if (!audioContext.audioWorklet) throw new Error('当前浏览器不支持采集');
       await audioContext.resume();
-      if (run !== captureGeneration) { disconnectAudio(); return; }
+      if (run !== captureGeneration) return;
       sampleRate = audioContext.sampleRate;
       if (sampleRate !== TARGET_RATE) throw new Error(`这台设备的浏览器只能给 ${formatRate(sampleRate)}，打印机需要 ${formatRate(TARGET_RATE)}`);
       const captureSettings = readCaptureSettings(lastTrack, trackSettings, sampleRate);
 
-      session = await createSession(trackSettings, captureSettings, sampleRate);
+      const created = await createSession(trackSettings, captureSettings, sampleRate);
       if (run !== captureGeneration) {
-        const abandonedSession = session; session = null;
-        disconnectAudio(); void stopSessionRemote(abandonedSession); return;
+        void stopSessionRemote(created);
+        return;
       }
+      session = created;
       sequence = 0;
 
       analyserNode = audioContext.createAnalyser(); analyserNode.fftSize = 2048; analyserNode.minDecibels = SPECTRUM_MIN_DB; analyserNode.maxDecibels = SPECTRUM_MAX_DB; analyserNode.smoothingTimeConstant = .72;
       sourceNode = audioContext.createMediaStreamSource(stream); sourceNode.connect(analyserNode);
       const moduleUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }));
       try { await audioContext.audioWorklet.addModule(moduleUrl); } finally { URL.revokeObjectURL(moduleUrl); }
-      if (run !== captureGeneration) { disconnectAudio(); return; }
+      if (run !== captureGeneration) return;
       captureNode = new AudioWorkletNode(audioContext, 'phone-mic-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
       silentGain = audioContext.createGain(); silentGain.gain.value = 0;
       analyserNode.connect(silentGain); sourceNode.connect(captureNode).connect(silentGain).connect(audioContext.destination);
@@ -459,10 +509,10 @@
           contextUs: Math.round(audioContext.currentTime * 1e6),
         });
       };
-      captureNode.onprocessorerror = () => failTransport(new Error('采集被中断，请重试'));
+      captureNode.onprocessorerror = () => recoverCapture(run);
       accepting = true; setButtons(true); showConnection(`${connectedText('传输中')} · 等待接收`); showStatus('正在采集'); void monitorReceive(session);
       await acquireWakeLock();
-      if (run !== captureGeneration || !accepting) { disconnectAudio(); return; }
+      if (run !== captureGeneration || !accepting) return;
       beginRender();
     } catch (error) {
       if (run !== captureGeneration) return;
@@ -485,29 +535,27 @@
   async function onVisibilityChange() {
     if (document.hidden) return;
     if (!session && autoStartEnabled) scheduleCaptureRetry(0);
-    if (!audioContext || !accepting) return;
+    const context = audioContext;
+    const run = captureGeneration;
+    if (!context || !accepting) return;
     await acquireWakeLock();
+    if (run !== captureGeneration) return;
     try {
-      if (audioContext.state !== 'running') await audioContext.resume();
-      if (lastTrack && lastTrack.readyState !== 'live') failTransport(new Error('采集被中断，请重试'));
-    } catch (error) { failTransport(error); }
+      if (context.state !== 'running') await context.resume();
+      if (lastTrack?.readyState === 'ended') recoverCapture(run);
+    } catch (_) { recoverCapture(run); }
   }
   function applyPairing() { const value = pairingInput.value.trim(); if (!value) { showStatus('请输入配对码'); try { pairingInput.focus(); } catch (_) {} return; } rememberPairing(value); pairingInput.value = ''; hidePairing(); autoStartEnabled = true; pendingStart = false; void startCapture(); }
-  toggleButton.addEventListener('click', () => { if (session || starting || audioContext) { void stopCapture(); return; } autoStartEnabled = true; pendingStart = false; void startCapture(); });
+  toggleButton.addEventListener('click', () => { if (session || starting || audioContext || retryTimer) { void stopCapture(); return; } autoStartEnabled = true; pendingStart = false; void startCapture(); });
   pairingApplyButton.addEventListener('click', applyPairing);
   pairingInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); applyPairing(); } });
   document.addEventListener('visibilitychange', onVisibilityChange);
   function stopOnExit() {
     if (exitHandled) return;
     exitHandled = true;
-    captureGeneration++;
-    starting = false;
     autoStartEnabled = true;
-    accepting = false;
     sendStopBeacon();
-    session = null;
-    sendQueue.length = 0;
-    disconnectAudio();
+    resetCapture();
   }
   function pairingFromAddress() {
     // The printer shows the address of the page with the code in it, so the

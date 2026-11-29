@@ -11,13 +11,14 @@ const hooks = `globalThis.api = {
   fetchTimed, failTransport, reconnectTransport, pollServiceVersion, sendChunk, stopCapture,
   worklet: WORKLET_SOURCE,
   seed() {
-    audioContext = { state: 'running', close() { throw Error('capture closed'); } };
+    audioContext = { state: 'running', close: async () => {} };
     lastTrack = { readyState: 'live', getSettings: () => ({ sampleRate: 48000 }) };
-    wakeLock = { released: false, release() { throw Error('wake lock released'); } };
+    wakeLock = { released: false, release: async () => {} };
     session = { token: 'old', status_url: '/old/status', chunk_url: '/old/chunk' };
     phoneRevision = 'loaded'; accepting = true;
   },
   state: () => ({ session, sequence, transportFailed, audioContext, wakeLock, phoneRevision, reloadPending }),
+  captureEndHandler: () => recoverCapture.bind(null, captureGeneration),
   stopped() { audioContext = null; lastTrack = null; wakeLock = null; session = null; autoStartEnabled = false; captureGeneration++; },
 };})();`;
 
@@ -119,6 +120,21 @@ test('stop during reconnect cannot resurrect capture', async () => {
   await reconnect;
   assert.equal(api.state().session, null);
   assert.equal(api.state().audioContext, null);
+});
+
+test('capture failure keeps the screen awake until the retry or a deliberate stop', async () => {
+  const { api, timers } = fixture(() => { throw Error('unexpected fetch'); });
+  api.seed();
+  const original = api.state();
+  const endCapture = api.captureEndHandler();
+  endCapture();
+  endCapture();
+  assert.equal(api.state().audioContext, null);
+  assert.equal(api.state().wakeLock, original.wakeLock);
+  assert.equal(timers.size, 1);
+  await api.stopCapture();
+  assert.equal(api.state().wakeLock, null);
+  assert.equal(timers.size, 0);
 });
 
 test('worklet exposes frame gaps without merging samples across them', () => {
