@@ -168,6 +168,27 @@ static void source_reuse(const char *path,uint8_t *pixels){
     puts("Same-source viewport reuse, manual follow and changed-file invalidation passed");
 }
 
+static void live_layer(const char *path,uint8_t *pixels){
+    GcodePreviewSource source={path,"layers.gcode",64,48,1,0,1};
+    struct stat info;assert(!stat(path,&info));
+    pthread_mutex_lock(&gate);
+    printer=(PrintProgress){.state=JOB_PRINTING,.file_position=info.st_size,
+        .file_size=info.st_size,.current_layer=1,.total_layers=2};
+    strcpy(printer.filename,"layers.gcode");pthread_mutex_unlock(&gate);
+    GcodePreview *p=api->create();assert(p);assert(!api->load(p,&source));
+    GcodePreviewStatus s=frame(p,pixels,20,0,10);assert(s.live_follow);
+    /* The queued SD byte position stays at EOF: only the machine layer changes. */
+    pthread_mutex_lock(&gate);printer.current_layer=2;pthread_mutex_unlock(&gate);
+    s=frame(p,pixels,20,1,10);assert(s.live_follow);
+    api->action(p,GCODE_PREVIEW_LAYER,0,0);frame(p,pixels,20,0,10);
+    pthread_mutex_lock(&gate);printer.current_layer=1;pthread_mutex_unlock(&gate);
+    s=frame(p,pixels,20,0,10);assert(!s.live_follow);
+    api->action(p,GCODE_PREVIEW_FOLLOW,0,0);s=frame(p,pixels,20,0,10);assert(s.live_follow);
+    api->destroy(p);
+    pthread_mutex_lock(&gate);printer=(PrintProgress){.state=JOB_IDLE};pthread_mutex_unlock(&gate);
+    puts("Machine layer overrides queued bytes; layer-only updates redraw and manual selection remains manual");
+}
+
 static void padded_frame(GcodePreview *p){
     const size_t width=64,height=48,stride=width*4+13,capacity=stride*(height-1)+width*4;
     uint8_t pixels[stride*height+16];memset(pixels,0xa5,sizeof(pixels));
@@ -261,6 +282,7 @@ int main(void){
     pthread_t destroyer;assert(!pthread_create(&destroyer,NULL,destroy_session,p));
     usleep(10000);release();assert(!pthread_join(destroyer,NULL));
     source_identity(first,pixels);
+    live_layer(first,pixels);
     source_reuse(second,pixels);
     pthread_mutex_lock(&gate);assert(created==destroyed);pthread_mutex_unlock(&gate);
     unlink(first);unlink(second);free(pixels);

@@ -4,13 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* These offsets belong only to the vendor 2.1.0.157 binary with this hash. */
-#define STOCK_GUI_SHA256 "2cf51b704a1d750f269f4132f108197ea7ec3b4b0865b070b87e150bf9d0e472"
+/* These offsets belong only to the vendor 2.1.2.159 binary with this hash. */
+#define STOCK_GUI_SHA256 "fe4f383c6964e1bb6401685163607aa7ad48361bfaf42a7b31b4c7d95bc32159"
 #define STOCK_MAIN_OFFSET 0xe800u
 #define STOCK_LV_INIT_OFFSET 0xc8160u
 #define STOCK_SW_FILL_OFFSET 0x81070u
 #define STOCK_FILL_INIT_OFFSET 0x83560u
-#define STOCK_GLOBAL_GOT_OFFSET 0x640f38u
+#define STOCK_GLOBAL_GOT_OFFSET 0x641f38u
 #define STOCK_UNIT_HEAD_OFFSET 0x218u
 #define STOCK_UNIT_COUNT_OFFSET 0x220u
 #define STOCK_SW_DISPATCH_OFFSET 0x689f0u

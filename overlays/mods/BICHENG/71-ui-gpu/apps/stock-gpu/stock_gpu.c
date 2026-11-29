@@ -186,7 +186,7 @@ static void restore(void)
     report(true);
 }
 
-/* Called only by the existing hash-gated 2.1.0.157 main-loop integration,
+/* Called only by the existing hash-gated 2.1.2.159 main-loop integration,
  * outside the native LVGL lock, after installing the complete-frame presenter. */
 __attribute__((visibility("default")))
 unsigned stock_gpu_tick(uintptr_t base,void *display,unsigned delay)

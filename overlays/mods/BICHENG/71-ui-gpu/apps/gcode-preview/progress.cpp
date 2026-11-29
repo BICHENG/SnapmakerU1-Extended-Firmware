@@ -34,6 +34,16 @@ int progress_parse(const char *data,size_t length,PrintProgress *out) {
         const auto& sd=status.at("virtual_sdcard");
         p.file_position=integer(sd.at("file_position"));p.file_size=integer(sd.at("file_size"));
         if(p.file_position>p.file_size||(p.state!=JOB_IDLE&&!name.size()))return -1;
+        if(const auto* info=stats.as_object().if_contains("info");info&&info->is_object()) {
+            const auto* layer=info->as_object().if_contains("current_layer");
+            const auto* total=info->as_object().if_contains("total_layer");
+            if(layer&&total&&!layer->is_null()&&!total->is_null()) {
+                const auto current=integer(*layer),count=integer(*total);
+                if(count>UINT32_MAX||current>count)return -1;
+                p.current_layer=static_cast<uint32_t>(current);
+                p.total_layers=static_cast<uint32_t>(count);
+            }
+        }
         *out=p;return 0;
     } catch(const std::exception&) {return -1;}
 }

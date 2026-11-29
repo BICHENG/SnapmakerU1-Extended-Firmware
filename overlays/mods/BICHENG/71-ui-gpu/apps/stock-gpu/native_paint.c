@@ -18,7 +18,7 @@ static bool bitmap_valid(const stock_draw_buf_t *b) {
 }
 static void fill_gpu(stock_draw_unit_t *unit,const stock_fill_dsc_t *fill,const stock_area_t *coords) {
     if(active->error)return;
-    /* Verified in 2.1.0.157 at 0x81118..0x81130: direction is bits 0..2 of descriptor byte 67. */
+    /* Verified in 2.1.2.159 at 0x81118..0x81130: direction is bits 0..2 of descriptor byte 67. */
     if(fill->base.dsc_size!=112||(fill->gradient[11]&7)){reject("fill_gradient_or_abi");return;}
     if(!ui_gpu2d_fill(active->gpu,area(coords),area(unit->clip_area),fill->radius,
         ((uint32_t)fill->red<<16)|((uint32_t)fill->green<<8)|fill->blue,fill->opacity))reject("fill_output");

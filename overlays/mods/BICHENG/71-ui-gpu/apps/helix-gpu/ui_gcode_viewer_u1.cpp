@@ -24,6 +24,7 @@
 #include <vector>
 
 namespace {
+using namespace helix::ui;
 using helix::GcodeViewerRenderMode;
 using helix::GcodeViewerState;
 
@@ -73,7 +74,10 @@ struct Viewer {
     gcode_viewer_load_callback_t load_callback = nullptr, first_callback = nullptr;
     void* load_user_data = nullptr;
     void* first_user_data = nullptr;
-    ui_gcode_viewer_clear_cb_t clear_callback = nullptr;
+    gcode_viewer_render_path_callback_t render_path_callback = nullptr;
+    void* render_path_user_data = nullptr;
+    bool render_path_notified = false, rendered_3d = false;
+    gcode_viewer_clear_cb_t clear_callback = nullptr;
     void* clear_user_data = nullptr;
     bool paused = false, load_notified = false, first_notified = false;
     bool fallback_notified = false, slider_dragging = false, dragged = false;
@@ -159,8 +163,8 @@ void update_controls(Viewer& viewer) {
     std::string text(label);
     std::string time_text;
     if (status.live_available && !viewer.job_filename.empty() &&
-        viewer.job_filename == get_printer_state().get_effective_print_filename()) {
-        const int remaining = lv_subject_get_int(get_printer_state().get_print_time_left_subject());
+        viewer.job_filename == get_printer_state().print_state().get_effective_print_filename()) {
+        const int remaining = lv_subject_get_int(get_printer_state().print_state().get_print_time_left_subject());
         if (remaining > 0) {
             std::snprintf(label, sizeof(label), "%s %dh%02dm", lv_tr("remaining"),
                           remaining / 3600, (remaining / 60) % 60);
@@ -260,6 +264,16 @@ void tick(lv_timer_t* timer) {
         viewer->first_notified = true;
         if (viewer->first_callback) {
             viewer->first_callback(viewer->object, viewer->first_user_data, true);
+            return;
+        }
+    }
+    if (viewer->first_notified && (!viewer->render_path_notified ||
+        viewer->rendered_3d == static_cast<bool>(viewer->status.flat))) {
+        viewer->render_path_notified = true;
+        viewer->rendered_3d = !viewer->status.flat;
+        if (viewer->render_path_callback) {
+            viewer->render_path_callback(viewer->object, viewer->render_path_user_data,
+                                         viewer->rendered_3d);
             return;
         }
     }
@@ -428,7 +442,9 @@ void deleted(lv_event_t* event) {
 }
 } // namespace
 
-lv_obj_t* ui_gcode_viewer_create(lv_obj_t* parent) {
+namespace helix::ui {
+
+lv_obj_t* gcode_viewer_create(lv_obj_t* parent) {
     auto* object = lv_obj_create(parent);
     auto viewer = std::make_unique<Viewer>();
     viewer->object = object;
@@ -452,7 +468,7 @@ lv_obj_t* ui_gcode_viewer_create(lv_obj_t* parent) {
     return object;
 }
 
-void ui_gcode_viewer_set_job_filename(lv_obj_t* object, const char* filename,
+void gcode_viewer_set_job_filename(lv_obj_t* object, const char* filename,
                                     const char* estimated_time) {
     if (auto* viewer = state(object)) {
         viewer->next_job_filename = filename ? filename : "";
@@ -460,7 +476,7 @@ void ui_gcode_viewer_set_job_filename(lv_obj_t* object, const char* filename,
     }
 }
 
-void ui_gcode_viewer_load_file(lv_obj_t* object, const char* path) {
+void gcode_viewer_load_file(lv_obj_t* object, const char* path) {
     auto* viewer = state(object);
     if (!viewer)
         return;
@@ -502,28 +518,38 @@ void ui_gcode_viewer_load_file(lv_obj_t* object, const char* path) {
     wake(*viewer);
 }
 
-void ui_gcode_viewer_set_load_callback(lv_obj_t* object, gcode_viewer_load_callback_t callback, void* data) {
+void gcode_viewer_set_load_callback(lv_obj_t* object, gcode_viewer_load_callback_t callback, void* data) {
     if (auto* viewer = state(object)) {
         viewer->load_callback = callback;
         viewer->load_user_data = data;
     }
 }
 
-void ui_gcode_viewer_set_first_frame_callback(lv_obj_t* object, gcode_viewer_load_callback_t callback, void* data) {
+void gcode_viewer_set_first_frame_callback(lv_obj_t* object, gcode_viewer_load_callback_t callback, void* data) {
     if (auto* viewer = state(object)) {
         viewer->first_callback = callback;
         viewer->first_user_data = data;
     }
 }
 
-void ui_gcode_viewer_set_clear_callback(lv_obj_t* object, ui_gcode_viewer_clear_cb_t callback, void* data) {
+void gcode_viewer_set_render_path_callback(lv_obj_t* object,
+    gcode_viewer_render_path_callback_t callback, void* data) {
+    if (auto* viewer = state(object)) {
+        viewer->render_path_callback = callback;
+        viewer->render_path_user_data = data;
+        viewer->render_path_notified = false;
+        wake(*viewer);
+    }
+}
+
+void gcode_viewer_set_clear_callback(lv_obj_t* object, gcode_viewer_clear_cb_t callback, void* data) {
     if (auto* viewer = state(object)) {
         viewer->clear_callback = callback;
         viewer->clear_user_data = data;
     }
 }
 
-void ui_gcode_viewer_clear(lv_obj_t* object) {
+void gcode_viewer_clear(lv_obj_t* object) {
     auto* viewer = state(object);
     if (!viewer)
         return;
@@ -545,19 +571,19 @@ void ui_gcode_viewer_clear(lv_obj_t* object) {
         viewer->clear_callback(object, viewer->clear_user_data);
 }
 
-void ui_gcode_viewer_clear_all_active() {
+void gcode_viewer_clear_all_active() {
     const auto active = viewers;
     for (auto* viewer : active)
         if (lv_obj_is_valid(viewer))
-            ui_gcode_viewer_clear(viewer);
+            gcode_viewer_clear(viewer);
 }
 
-bool ui_gcode_viewer_has_content(lv_obj_t* object) {
+bool gcode_viewer_has_content(lv_obj_t* object) {
     auto* viewer = state(object);
     return viewer && viewer->phase == GcodeViewerState::Loaded && viewer->status.layers;
 }
 
-void ui_gcode_viewer_set_paused(lv_obj_t* object, bool paused) {
+void gcode_viewer_set_paused(lv_obj_t* object, bool paused) {
     if (auto* viewer = state(object)) {
         viewer->paused = paused;
         if (paused)
@@ -568,48 +594,48 @@ void ui_gcode_viewer_set_paused(lv_obj_t* object, bool paused) {
     }
 }
 
-bool ui_gcode_viewer_is_paused(lv_obj_t* object) {
+bool gcode_viewer_is_paused(lv_obj_t* object) {
     auto* viewer = state(object);
     return !viewer || viewer->paused;
 }
 
-void ui_gcode_viewer_force_redraw(lv_obj_t* object) {
+void gcode_viewer_force_redraw(lv_obj_t* object) {
     if (auto* viewer = state(object)) {
         action(*viewer, GCODE_PREVIEW_REFRESH);
         lv_obj_invalidate(object);
     }
 }
 
-void ui_gcode_viewer_set_render_mode(lv_obj_t* object, GcodeViewerRenderMode mode) {
+void gcode_viewer_set_render_mode(lv_obj_t* object, GcodeViewerRenderMode mode) {
     if (auto* viewer = state(object)) {
         viewer->mode = mode;
         action(*viewer, GCODE_PREVIEW_FLAT, mode == GcodeViewerRenderMode::Layer2D ? 1.0f : 0.0f);
     }
 }
 
-bool ui_gcode_viewer_is_using_2d_mode(lv_obj_t* object) {
+bool gcode_viewer_is_using_2d_mode(lv_obj_t* object) {
     auto* viewer = state(object);
     return viewer && viewer->mode == GcodeViewerRenderMode::Layer2D;
 }
 
-void ui_gcode_viewer_zoom(lv_obj_t* object, float factor) {
+void gcode_viewer_zoom(lv_obj_t* object, float factor) {
     if (auto* viewer = state(object); viewer && std::isfinite(factor) && factor > 0)
         action(*viewer, GCODE_PREVIEW_ZOOM, factor);
 }
 
-void ui_gcode_viewer_reset_camera(lv_obj_t* object) {
+void gcode_viewer_reset_camera(lv_obj_t* object) {
     if (auto* viewer = state(object)) {
         action(*viewer, GCODE_PREVIEW_RESET);
         action(*viewer, GCODE_PREVIEW_FLAT, viewer->mode == GcodeViewerRenderMode::Layer2D ? 1.0f : 0.0f);
     }
 }
 
-void ui_gcode_viewer_set_view(lv_obj_t* object, helix::GcodeViewerPresetView preset) {
+void gcode_viewer_set_view(lv_obj_t* object, helix::GcodeViewerPresetView preset) {
     if (preset == helix::GcodeViewerPresetView::Top)
-        ui_gcode_viewer_set_render_mode(object, GcodeViewerRenderMode::Layer2D);
+        gcode_viewer_set_render_mode(object, GcodeViewerRenderMode::Layer2D);
     else {
-        ui_gcode_viewer_set_render_mode(object, GcodeViewerRenderMode::Render3D);
-        ui_gcode_viewer_reset_camera(object);
+        gcode_viewer_set_render_mode(object, GcodeViewerRenderMode::Render3D);
+        gcode_viewer_reset_camera(object);
         if (auto* viewer = state(object)) {
             if (preset == helix::GcodeViewerPresetView::Front)
                 action(*viewer, GCODE_PREVIEW_ROTATE, .45f, .6f);
@@ -619,28 +645,28 @@ void ui_gcode_viewer_set_view(lv_obj_t* object, helix::GcodeViewerPresetView pre
     }
 }
 
-void ui_gcode_viewer_set_camera_azimuth(lv_obj_t* object, float degrees) {
+void gcode_viewer_set_camera_azimuth(lv_obj_t* object, float degrees) {
     if (auto* viewer = state(object); viewer && viewer->preview && std::isfinite(degrees)) {
         if (viewer->api->poll(viewer->preview, &viewer->status, nullptr, 0, 0) >= 0)
             action(*viewer, GCODE_PREVIEW_ROTATE, degrees * .0174532925f - viewer->status.yaw, 0);
     }
 }
 
-void ui_gcode_viewer_set_camera_elevation(lv_obj_t* object, float degrees) {
+void gcode_viewer_set_camera_elevation(lv_obj_t* object, float degrees) {
     if (auto* viewer = state(object); viewer && viewer->preview && std::isfinite(degrees)) {
         if (viewer->api->poll(viewer->preview, &viewer->status, nullptr, 0, 0) >= 0)
             action(*viewer, GCODE_PREVIEW_ROTATE, 0, degrees * .0174532925f - viewer->status.tilt);
     }
 }
 
-void ui_gcode_viewer_set_camera_zoom(lv_obj_t* object, float zoom) {
+void gcode_viewer_set_camera_zoom(lv_obj_t* object, float zoom) {
     if (auto* viewer = state(object); viewer && viewer->preview && std::isfinite(zoom) && zoom > 0) {
         if (viewer->api->poll(viewer->preview, &viewer->status, nullptr, 0, 0) >= 0 && viewer->status.zoom > 0)
             action(*viewer, GCODE_PREVIEW_ZOOM, zoom / viewer->status.zoom);
     }
 }
 
-void ui_gcode_viewer_set_print_progress(lv_obj_t* object, int layer) {
+void gcode_viewer_set_print_progress(lv_obj_t* object, int layer) {
     if (auto* viewer = state(object)) {
         const bool follow = layer >= 0;
         if (viewer->wants_follow == follow)
@@ -653,35 +679,35 @@ void ui_gcode_viewer_set_print_progress(lv_obj_t* object, int layer) {
     }
 }
 
-int ui_gcode_viewer_get_max_layer(lv_obj_t* object) {
+int gcode_viewer_get_max_layer(lv_obj_t* object) {
     auto* viewer = state(object);
     return viewer && viewer->status.layers ? static_cast<int>(viewer->status.layers - 1) : -1;
 }
 
-int ui_gcode_viewer_get_layer_count(lv_obj_t* object) {
+int gcode_viewer_get_layer_count(lv_obj_t* object) {
     auto* viewer = state(object);
     return viewer ? static_cast<int>(viewer->status.layers) : 0;
 }
 
-const char* ui_gcode_viewer_get_filename(lv_obj_t* object) {
+const char* gcode_viewer_get_filename(lv_obj_t* object) {
     auto* viewer = state(object);
     return viewer && !viewer->filename.empty() ? viewer->filename.c_str() : nullptr;
 }
 
-float ui_gcode_viewer_get_load_progress(lv_obj_t* object) {
+float gcode_viewer_get_load_progress(lv_obj_t* object) {
     auto* viewer = state(object);
     return viewer && viewer->phase == GcodeViewerState::Loading ? 0.0f : 1.0f;
 }
 
-bool ui_gcode_viewer_pump_offscreen_2d(lv_obj_t* object) {
+bool gcode_viewer_pump_offscreen_2d(lv_obj_t* object) {
     auto* viewer = state(object);
-    if (!viewer || !ui_gcode_viewer_is_using_2d_mode(object))
+    if (!viewer || !gcode_viewer_is_using_2d_mode(object))
         return false;
     wake(*viewer);
     return viewer->embedded_frame != nullptr;
 }
 
-std::set<int> ui_gcode_viewer_get_tools_used(lv_obj_t* object) {
+std::set<int> gcode_viewer_get_tools_used(lv_obj_t* object) {
     std::set<int> result;
     if (auto* viewer = state(object))
         for (int tool = 0; tool < 4; ++tool)
@@ -692,33 +718,42 @@ std::set<int> ui_gcode_viewer_get_tools_used(lv_obj_t* object) {
 
 // The shared native renderer has no object hit testing or host palette overrides.
 // Exclusion remains in Helix's explicit object list; preview gestures never issue commands.
-void ui_gcode_viewer_set_object_tap_callback(lv_obj_t*, gcode_viewer_object_tap_callback_t, void*) {}
-void ui_gcode_viewer_set_object_long_press_callback(lv_obj_t*, gcode_viewer_object_long_press_callback_t, void*) {}
-void ui_gcode_viewer_set_highlighted_objects(lv_obj_t*, const std::unordered_set<std::string>&) {}
-void ui_gcode_viewer_set_excluded_objects(lv_obj_t*, const std::unordered_set<std::string>&) {}
-void ui_gcode_viewer_set_tool_colors(lv_obj_t*, const std::vector<uint32_t>&) {}
-bool ui_gcode_viewer_apply_ams_tool_colors(lv_obj_t*) { return false; }
-const helix::gcode::ParsedGCodeFile* ui_gcode_viewer_get_parsed_file(lv_obj_t*) { return nullptr; }
-bool ui_gcode_viewer_adopt_palette_if_empty(lv_obj_t*, std::vector<std::string>&) { return false; }
-const char* ui_gcode_viewer_get_filament_type(lv_obj_t*) { return nullptr; }
-void ui_gcode_viewer_set_specular(lv_obj_t*, float, float) {}
-void ui_gcode_viewer_set_debug_colors(lv_obj_t*, bool) {}
-void ui_gcode_viewer_set_show_travels(lv_obj_t*, bool) {}
-void ui_gcode_viewer_set_ghost_mode(lv_obj_t*, int) {}
-void ui_gcode_viewer_set_thumbnail_parity(lv_obj_t*, bool) {}
-void ui_gcode_viewer_disable_streaming(lv_obj_t*) {}
-void ui_gcode_viewer_set_bottom_occluder(lv_obj_t*, lv_obj_t*) {}
+void gcode_viewer_set_object_tap_callback(lv_obj_t*, gcode_viewer_object_tap_callback_t, void*) {}
+void gcode_viewer_set_object_long_press_callback(lv_obj_t*, gcode_viewer_object_long_press_callback_t, void*) {}
+void gcode_viewer_set_highlighted_objects(lv_obj_t*, const std::unordered_set<std::string>&) {}
+void gcode_viewer_set_excluded_objects(lv_obj_t*, const std::unordered_set<std::string>&) {}
+void gcode_viewer_set_tool_colors(lv_obj_t*, const std::vector<uint32_t>&) {}
+bool gcode_viewer_apply_ams_tool_colors(lv_obj_t*) { return false; }
+const helix::gcode::ParsedGCodeFile* gcode_viewer_get_parsed_file(lv_obj_t*) { return nullptr; }
+bool gcode_viewer_adopt_palette_if_empty(lv_obj_t*, std::vector<std::string>&) { return false; }
+const char* gcode_viewer_get_filament_type(lv_obj_t*) { return nullptr; }
+void gcode_viewer_set_specular(lv_obj_t*, float, float) {}
+void gcode_viewer_set_debug_colors(lv_obj_t*, bool) {}
+void gcode_viewer_set_show_travels(lv_obj_t*, bool) {}
+void gcode_viewer_set_ghost_mode(lv_obj_t*, int) {}
+void gcode_viewer_set_thumbnail_parity(lv_obj_t*, bool) {}
+void gcode_viewer_disable_streaming(lv_obj_t*) {}
+bool gcode_viewer_load_skipped_for_cost(lv_obj_t*) { return false; }
+bool gcode_viewer_would_stream(lv_obj_t*, const std::string&) { return false; }
+void gcode_viewer_set_layer_index_sidecar(lv_obj_t*, std::string) {}
+void gcode_viewer_set_object_badges(lv_obj_t*, std::vector<helix::ui::ObjectBadge>) {}
+void gcode_viewer_set_excluded_badges_pickable(lv_obj_t*, bool) {}
+std::optional<helix::FitBox> gcode_viewer_get_model_bounds(lv_obj_t*) { return std::nullopt; }
+helix::gcode::PauseScanPtr gcode_viewer_get_pause_scan(lv_obj_t*) { return {}; }
+void gcode_viewer_set_bottom_occluder(lv_obj_t*, lv_obj_t*) {}
 
 static void* xml_create(lv_xml_parser_state_t* parser, const char**) {
-    return ui_gcode_viewer_create(static_cast<lv_obj_t*>(lv_xml_state_get_parent(parser)));
+    return gcode_viewer_create(static_cast<lv_obj_t*>(lv_xml_state_get_parent(parser)));
 }
 static void xml_apply(lv_xml_parser_state_t* parser, const char** attributes) {
     lv_xml_obj_apply(parser, attributes);
 }
-void ui_gcode_viewer_register() {
+void gcode_viewer_register() {
     static const char* const languages[] = {"zh", nullptr};
     static const char* const tags[] = {"Current layer", "Remaining", nullptr};
     static const char* const translations[] = {"当前层", "剩余"};
     lv_translation_add_static(languages, tags, translations);
     lv_xml_register_widget("gcode_viewer", xml_create, xml_apply);
 }
+
+} // namespace helix::ui

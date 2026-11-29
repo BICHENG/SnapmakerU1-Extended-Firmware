@@ -1,6 +1,8 @@
+diff --git a/Makefile b/Makefile
+index f198b702..072f942d 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -416,6 +416,9 @@
+@@ -455,6 +455,9 @@ ENABLE_SCREENSAVER ?= yes
  
  # Application C sources
  APP_C_SRCS := $(wildcard $(SRC_DIR)/*.c)
@@ -10,19 +12,19 @@
  APP_C_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(APP_C_SRCS))
  
  # Application C++ sources (exclude test binaries, splash binary, and lvgl-demo)
-@@ -425,6 +428,11 @@
+@@ -464,6 +467,11 @@ APP_SRCS := $(filter-out $(SRC_DIR)/test_dynamic_cards.cpp $(SRC_DIR)/test_respo
  APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/tools/*.cpp),$(APP_SRCS))
  # Exclude src/bluetooth/ — built as separate shared library (mk/bluetooth.mk)
  APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/bluetooth/*.cpp),$(APP_SRCS))
 +ifeq ($(PLATFORM_TARGET),snapmaker-u1)
-+    APP_SRCS := $(filter-out $(SRC_DIR)/ui/ui_gcode_viewer.cpp,$(APP_SRCS))
++    APP_SRCS := $(filter-out $(SRC_DIR)/ui/ui_gcode_viewer.cpp $(SRC_DIR)/ui/gcode_viewer_loader.cpp $(SRC_DIR)/ui/gcode_viewer_input.cpp,$(APP_SRCS))
 +else
 +    APP_SRCS := $(filter-out $(SRC_DIR)/ui/ui_gcode_viewer_u1.cpp,$(APP_SRCS))
 +endif
  # Exclude GLES renderer when not enabled
  ifneq ($(ENABLE_GLES_3D),yes)
      APP_SRCS := $(filter-out $(SRC_DIR)/rendering/gcode_gles_renderer.cpp,$(APP_SRCS))
-@@ -1428,3 +1436,8 @@
+@@ -1684,3 +1692,8 @@ install:
  		echo "  → certs/"; \
  	fi
  	@echo "$(GREEN)Install complete: $(DESTDIR)/opt/helixscreen/$(RESET)"
@@ -31,21 +33,115 @@
 +MALI_LIB ?= build-support/libmali.so.1
 +LDFLAGS += $(MALI_LIB)
 +endif
+diff --git a/docker/Dockerfile.snapmaker-u1 b/docker/Dockerfile.snapmaker-u1
+index 5efc6ffc..c5f481d3 100644
+--- a/docker/Dockerfile.snapmaker-u1
++++ b/docker/Dockerfile.snapmaker-u1
+@@ -56,6 +56,9 @@ RUN dpkg --add-architecture arm64 && apt-get update && apt-get install -y --no-i
+     zlib1g-dev:arm64 \
+     libzstd-dev:arm64 \
+     libdrm-dev:arm64 \
++    libegl-dev:arm64 \
++    libgles-dev:arm64 \
++    libgbm-dev:arm64 \
+     libinput-dev:arm64 \
+     libudev-dev:arm64 \
+     libevdev-dev:arm64 \
+diff --git a/include/display_manager.h b/include/display_manager.h
+index 07ad5495..5a6c2b29 100644
+--- a/include/display_manager.h
++++ b/include/display_manager.h
+@@ -23,6 +23,9 @@
+ #include <lvgl.h>
+ #include <memory>
+ #include <vector>
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++#include "ui-display.h"
++#endif
+ 
+ /**
+  * @brief Manages LVGL display initialization and lifecycle
+@@ -627,6 +630,10 @@ class DisplayManager : public helix::ICalibrationSink {
+ 
+     std::unique_ptr<DisplayBackend> m_backend;
+     lv_display_t* m_display = nullptr;
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++    uint32_t m_render_report_start = 0;
++    uint32_t m_render_frames = 0;
++#endif
+     lv_indev_t* m_pointer = nullptr;
+     lv_indev_t* m_keyboard = nullptr;
+     lv_group_t* m_input_group = nullptr;
+@@ -642,6 +649,9 @@ class DisplayManager : public helix::ICalibrationSink {
+     // Per-channel framebuffer color correction (gamma + warmth)
+     helix::ColorTransform m_color_transform;
+     lv_display_flush_cb_t m_original_flush_cb_for_color = nullptr;
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++    struct ui_display* m_u1_presenter = nullptr;
++#endif
+     void install_color_transform_hook();
+ 
+     // Remote-screen frame mirror (fb0 sink on the Snapmaker U1). Fed from the
+diff --git a/include/lv_draw_buf_guard.h b/include/lv_draw_buf_guard.h
+index 545ba12c..139322fc 100644
+--- a/include/lv_draw_buf_guard.h
++++ b/include/lv_draw_buf_guard.h
+@@ -37,6 +37,7 @@
+ #include "system/crash_handler.h"
+ 
+ #include <lvgl/lvgl.h>
++#include <lvgl/src/misc/cache/instance/lv_image_cache.h>
+ 
+ namespace helix {
+ 
+@@ -60,6 +61,7 @@ inline void safe_draw_buf_destroy(lv_draw_buf_t*& buf, const char* tag) {
+     if (lv_is_initialized()) {
+         crash_handler::breadcrumb::note(tag, "destroy_pre");
+         lv_draw_wait_for_finish();
++        lv_image_cache_drop(buf);
+         lv_draw_buf_destroy(buf);
+         crash_handler::breadcrumb::note(tag, "destroy_post");
+     }
+diff --git a/include/ui_gcode_viewer.h b/include/ui_gcode_viewer.h
+index d0779c54..2fcabe30 100644
+--- a/include/ui_gcode_viewer.h
++++ b/include/ui_gcode_viewer.h
+@@ -109,6 +109,10 @@ lv_obj_t* gcode_viewer_create(lv_obj_t* parent);
+  * Note: Async parsing not implemented in Phase 1 - parses synchronously.
+  */
+ void gcode_viewer_load_file(lv_obj_t* obj, const char* file_path);
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++void gcode_viewer_set_job_filename(lv_obj_t* obj, const char* filename,
++                                    const char* estimated_time = nullptr);
++#endif
+ 
+ /**
+  * @brief Set callback to be invoked when async file loading completes
+diff --git a/lv_conf.h b/lv_conf.h
+index ac058b97..f3f5686d 100644
 --- a/lv_conf.h
 +++ b/lv_conf.h
-@@ -165,6 +165,11 @@
- #define LV_DRAW_THREAD_STACK_SIZE    (32 * 1024)  /*[bytes]*/
+@@ -303,7 +303,7 @@
+  * so it is only reachable on the DRM+EGL presentation path.
+  * LV_USE_NANOVG builds the vendored library; LV_USE_DRAW_NANOVG builds the
+  * draw unit that uses it. The draw unit alone links with undefined nvg*. */
+-#ifdef HELIX_ENABLE_NANOVG
++#if defined(HELIX_ENABLE_NANOVG) || defined(HELIX_PLATFORM_SNAPMAKER_U1)
+     #define LV_USE_NANOVG       1
+     #define LV_USE_DRAW_NANOVG  1
+ #else
+@@ -325,6 +325,10 @@
+     #define LV_DRAW_TRANSFORM_USE_MATRIX 0
+ #endif
  
- #define LV_USE_DRAW_SW 1
 +#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+#define LV_USE_DRAW_NANOVG 1
-+#define LV_USE_NANOVG 1
-+#define LV_NANOVG_BACKEND LV_NANOVG_BACKEND_GLES3
++    #define LV_NANOVG_BACKEND LV_NANOVG_BACKEND_GLES3
 +#endif
- #if LV_USE_DRAW_SW == 1
- 
- 	/*
-@@ -926,7 +931,11 @@
++
+ #if LV_USE_DRAW_VG_LITE
+     /* Enable VG-Lite custom external 'gpu_init()' function */
+     #define LV_VG_LITE_USE_GPU_INIT 0
+@@ -969,7 +973,11 @@
  /*Enable Vector Graphic APIs
   *Requires `LV_USE_MATRIX = 1`
   *DISABLED: Not using vector graphics - saves significant binary size */
@@ -58,6 +154,27 @@
  
  /* Enable ThorVG (vector graphics library) from the src/libs folder
   * DISABLED: Not using SVG files - saves ~15MB compile time */
+diff --git a/mk/patch-markers.tsv b/mk/patch-markers.tsv
+index 3631f7e0..dad16a34 100644
+--- a/mk/patch-markers.tsv
++++ b/mk/patch-markers.tsv
+@@ -147,3 +147,14 @@ a8afac12a03ad2d7486627cc0b093b9dd842a118ab2fba455bd61300f7ece30e	libhv-websocket
+ 1aa02827183d14075f7489565585f5c7995707d34edf38b1589a3d2952538aa9	libhv-http-request-hook.patch	+	LIBHV_DIR	http/client/HttpClient.cpp	#include <atomic>	libhv HTTP request hook patch	Without it no HTTP request carries the Moonraker API key, so a printer with force_logins rejects every one.
+ 1aa02827183d14075f7489565585f5c7995707d34edf38b1589a3d2952538aa9	libhv-http-request-hook.patch	+	LIBHV_DIR	http/client/HttpClient.h	// PATCH NOTE(helixscreen): one hook sees every client request once its URL is	libhv HTTP request hook patch	Without it no HTTP request carries the Moonraker API key, so a printer with force_logins rejects every one.
+ a3a51b6740fca8562b0d5c748e8ef8f8121543df15e63e2b0ae49847e1a19386	lua-pattern-step-budget.patch	+	LUA_DIR	lstrlib.c	unsigned int matchsteps;  /* calls to 'match' since 'prepstate' */	Lua pattern step budget patch	Without it a backtracking string pattern runs past the plugin time budget and freezes the UI.
++32aa9a784999ecbf07917b9e77e0aeda3a7a9464b4309c90d2c7db53fdf9321d	lvgl-nanovg-correctness.patch	+	LVGL_DIR	src/draw/nanovg/lv_draw_nanovg_mask_rect.c	nvgRect(u->vg, t->clip_area.x1 - 1, t->clip_area.y1 - 1,	U1 lvgl-nanovg-correctness	
++32aa9a784999ecbf07917b9e77e0aeda3a7a9464b4309c90d2c7db53fdf9321d	lvgl-nanovg-correctness.patch	+	LVGL_DIR	src/draw/nanovg/lv_draw_nanovg.c	unit->vg = NVG_CTX_CREATE(NVG_ANTIALIAS);	U1 lvgl-nanovg-correctness	
++32aa9a784999ecbf07917b9e77e0aeda3a7a9464b4309c90d2c7db53fdf9321d	lvgl-nanovg-correctness.patch	+	LVGL_DIR	src/draw/nanovg/lv_nanovg_fbo_cache.c	uintptr_t owner;	U1 lvgl-nanovg-correctness	
++32aa9a784999ecbf07917b9e77e0aeda3a7a9464b4309c90d2c7db53fdf9321d	lvgl-nanovg-correctness.patch	+	LVGL_DIR	src/draw/nanovg/lv_nanovg_fbo_cache.h	struct _lv_cache_entry_t * lv_nanovg_fbo_cache_get(struct _lv_draw_nanovg_unit_t * u, const void * owner, int width, int height, int flags,	U1 lvgl-nanovg-correctness	
++32aa9a784999ecbf07917b9e77e0aeda3a7a9464b4309c90d2c7db53fdf9321d	lvgl-nanovg-correctness.patch	+	LVGL_DIR	src/draw/nanovg/lv_draw_nanovg_fill.c	nvgGlobalAlpha(u->vg, dsc->opa / 255.0f);	U1 lvgl-nanovg-correctness	
++32aa9a784999ecbf07917b9e77e0aeda3a7a9464b4309c90d2c7db53fdf9321d	lvgl-nanovg-correctness.patch	+	LVGL_DIR	src/draw/nanovg/lv_draw_nanovg_triangle.c	nvgGlobalAlpha(u->vg, dsc->opa / 255.0f);	U1 lvgl-nanovg-correctness	
++1ffe3eb1087ea2c7a72c679bdc2f3abbb04a205cc780223603a293dc83496908	lvgl-font-bitmap-stride.patch	+	LVGL_DIR	src/font/fmt_txt/lv_font_fmt_txt.c	static void decompress(const uint8_t * in, uint8_t * out, int32_t w, int32_t h, uint32_t stride, uint8_t bpp, bool prefilter);	U1 lvgl-font-bitmap-stride	
++5c06fe43ca72d8b4e3585874ee131574229719e76747ba2500915739658e6d1a	lvgl-nanovg-label-atlas.patch	+	LVGL_DIR	src/draw/nanovg/lv_draw_nanovg_private.h	void * letter_atlas;	U1 lvgl-nanovg-label-atlas	
++5c06fe43ca72d8b4e3585874ee131574229719e76747ba2500915739658e6d1a	lvgl-nanovg-label-atlas.patch	+	LVGL_DIR	src/libs/nanovg/nanovg.h	/* Positions are transformed in place; texture coordinates are normalized. */	U1 lvgl-nanovg-label-atlas	
++5c06fe43ca72d8b4e3585874ee131574229719e76747ba2500915739658e6d1a	lvgl-nanovg-label-atlas.patch	+	LVGL_DIR	src/libs/nanovg/nanovg.c	void nvgImageTriangles(NVGcontext * ctx, int image, NVGcolor color, NVGvertex * vertices, int count)	U1 lvgl-nanovg-label-atlas	
++5c06fe43ca72d8b4e3585874ee131574229719e76747ba2500915739658e6d1a	lvgl-nanovg-label-atlas.patch	+	LVGL_DIR	src/draw/nanovg/lv_draw_nanovg_label.c	#include <math.h>	U1 lvgl-nanovg-label-atlas	
+diff --git a/mk/patches.mk b/mk/patches.mk
+index 0de6df11..79a27bcc 100644
 --- a/mk/patches.mk
 +++ b/mk/patches.mk
 @@ -8,6 +8,17 @@
@@ -78,119 +195,31 @@
  	src/drivers/sdl/lv_sdl_window.c \
  	src/themes/default/lv_theme_default.c \
  	src/drivers/display/fb/lv_linux_fbdev.c \
-@@ -433,6 +444,21 @@
- 	else \
- 		echo "$(GREEN)✓ LVGL render-thread acquire/release barrier patch already applied$(RESET)"; \
+@@ -565,6 +576,9 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
+ 		printf '%s' "$$ok" > $(HELIX_FROM_CLEAN_SENTINEL); \
  	fi
-+	$(Q)if git -C $(LVGL_DIR) apply --check $(PATCH_DIR)/lvgl-nanovg-correctness.patch 2>/dev/null; then \
-+		git -C $(LVGL_DIR) apply $(PATCH_DIR)/lvgl-nanovg-correctness.patch; \
-+	elif ! git -C $(LVGL_DIR) apply -R --check $(PATCH_DIR)/lvgl-nanovg-correctness.patch 2>/dev/null; then \
-+		echo "LVGL NanoVG correctness patch conflicts" >&2; exit 1; \
-+	fi
-+	$(Q)if git -C $(LVGL_DIR) apply --check $(PATCH_DIR)/lvgl-font-bitmap-stride.patch 2>/dev/null; then \
-+		git -C $(LVGL_DIR) apply $(PATCH_DIR)/lvgl-font-bitmap-stride.patch; \
-+	elif ! git -C $(LVGL_DIR) apply -R --check $(PATCH_DIR)/lvgl-font-bitmap-stride.patch 2>/dev/null; then \
-+		echo "LVGL font bitmap stride patch conflicts" >&2; exit 1; \
-+	fi
-+	$(Q)if git -C $(LVGL_DIR) apply --check $(PATCH_DIR)/lvgl-nanovg-label-atlas.patch 2>/dev/null; then \
-+		git -C $(LVGL_DIR) apply $(PATCH_DIR)/lvgl-nanovg-label-atlas.patch; \
-+	elif ! git -C $(LVGL_DIR) apply -R --check $(PATCH_DIR)/lvgl-nanovg-label-atlas.patch 2>/dev/null; then \
-+		echo "LVGL NanoVG atlas patch conflicts" >&2; exit 1; \
-+	fi
- 	$(Q)if git -C $(LVGL_DIR) diff --quiet src/draw/sw/lv_draw_sw_letter.c 2>/dev/null; then \
- 		echo "$(YELLOW)→ Applying LVGL label draw NULL font guard patch...$(RESET)"; \
- 		if git -C $(LVGL_DIR) apply --check $(PATCH_DIR)/lvgl_draw_sw_label_null_guard.patch 2>/dev/null; then \
---- a/docker/Dockerfile.snapmaker-u1
-+++ b/docker/Dockerfile.snapmaker-u1
-@@ -56,6 +56,9 @@
-     zlib1g-dev:arm64 \
-     libzstd-dev:arm64 \
-     libdrm-dev:arm64 \
-+    libegl-dev:arm64 \
-+    libgles-dev:arm64 \
-+    libgbm-dev:arm64 \
-     libinput-dev:arm64 \
-     libudev-dev:arm64 \
-     libevdev-dev:arm64 \
---- a/include/display_manager.h
-+++ b/include/display_manager.h
-@@ -17,6 +17,9 @@
- #include <lvgl.h>
- #include <memory>
- #include <vector>
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+#include "ui-display.h"
-+#endif
- 
- /**
-  * @brief Manages LVGL display initialization and lifecycle
-@@ -680,6 +683,10 @@
- 
-     std::unique_ptr<DisplayBackend> m_backend;
-     lv_display_t* m_display = nullptr;
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+    uint32_t m_render_report_start = 0;
-+    uint32_t m_render_frames = 0;
-+#endif
-     lv_indev_t* m_pointer = nullptr;
-     lv_indev_t* m_keyboard = nullptr;
-     lv_group_t* m_input_group = nullptr;
-@@ -690,6 +697,9 @@
-     // Per-channel framebuffer color correction (gamma + warmth)
-     helix::ColorTransform m_color_transform;
-     lv_display_flush_cb_t m_original_flush_cb_for_color = nullptr;
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+    struct ui_display* m_u1_presenter = nullptr;
-+#endif
-     void install_color_transform_hook();
- 
-     // Remote-screen frame mirror (fb0 sink on the Snapmaker U1). Fed from the
---- a/include/ui_gcode_viewer.h
-+++ b/include/ui_gcode_viewer.h
-@@ -103,6 +103,12 @@
-  * Note: Async parsing not implemented in Phase 1 - parses synchronously.
-  */
- void ui_gcode_viewer_load_file(lv_obj_t* obj, const char* file_path);
-+
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+// Exact Moonraker filename for the next load when file_path is a downloaded cache.
-+void ui_gcode_viewer_set_job_filename(lv_obj_t* obj, const char* filename,
-+                                    const char* estimated_time = nullptr);
-+#endif
- 
- /**
-  * @brief Set callback to be invoked when async file loading completes
---- a/include/lv_draw_buf_guard.h
-+++ b/include/lv_draw_buf_guard.h
-@@ -37,6 +37,7 @@
- #include "system/crash_handler.h"
- 
- #include <lvgl/lvgl.h>
-+#include <lvgl/src/misc/cache/instance/lv_image_cache.h>
- 
- namespace helix {
- 
-@@ -60,6 +61,7 @@
-     if (lv_is_initialized()) {
-         crash_handler::breadcrumb::note(tag, "destroy_pre");
-         lv_draw_wait_for_finish();
-+        lv_image_cache_drop(buf);
-         lv_draw_buf_destroy(buf);
-         crash_handler::breadcrumb::note(tag, "destroy_post");
-     }
+ 	$(ECHO) "$(CYAN)Checking LVGL patches...$(RESET)"
++	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-nanovg-correctness.patch "U1 lvgl-nanovg-correctness"
++	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-font-bitmap-stride.patch "U1 lvgl-font-bitmap-stride"
++	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-nanovg-label-atlas.patch "U1 lvgl-nanovg-label-atlas"
+ 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_sdl_window.patch "LVGL SDL window patch"
+ 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_sdl_sw_android_debug.patch "LVGL SDL SW android debug + blendmode fix patch"
+ 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_theme_breakpoints.patch "LVGL theme breakpoints patch"
+diff --git a/src/application/display_manager.cpp b/src/application/display_manager.cpp
+index 32a6290d..3d3bdf76 100644
 --- a/src/application/display_manager.cpp
 +++ b/src/application/display_manager.cpp
-@@ -31,6 +31,9 @@
- #include "lvgl_log_handler.h"
- #include "printer_state.h"
- #include "remote_screen_fb0_sink.h"
+@@ -12,6 +12,9 @@
+  */
+ 
+ #include "display_manager.h"
 +#ifdef HELIX_PLATFORM_SNAPMAKER_U1
 +#include "ui_gpu_renderer.h"
 +#endif
- #include "runtime_config.h"
- #include "tap_latch.h"
- #ifdef HELIX_ENABLE_SCREENSAVER
-@@ -49,6 +52,7 @@
+ 
+ #include "print_lifecycle_state.h"
+ 
+@@ -58,6 +61,7 @@
  
  #include <algorithm>
  #include <cstdlib>
@@ -198,7 +227,7 @@
  #include <functional>
  #include <string>
  
-@@ -602,11 +606,15 @@
+@@ -498,11 +502,15 @@ bool DisplayManager::init(const Config& config) {
      // Install framebuffer color transform hook AFTER the backend's flush_cb
      // is set, so the splash-suspend path captures our wrapper (#803).
      install_color_transform_hook();
@@ -215,7 +244,7 @@
          auto sink = std::make_unique<helix::Fb0MailboxSink>(dev);
          m_remote_screen.add_sink(std::move(sink));
          m_remote_screen.start();
-@@ -628,6 +636,36 @@
+@@ -524,6 +532,36 @@ bool DisplayManager::init(const Config& config) {
          }
      }
  
@@ -252,7 +281,7 @@
      return true;
  }
  
-@@ -651,6 +689,10 @@
+@@ -550,6 +588,10 @@ void DisplayManager::shutdown() {
      // Stop the remote-screen mirror FIRST so no sink write races a freed
      // framebuffer during the LVGL/display teardown below.
      m_remote_screen.stop();
@@ -263,7 +292,7 @@
  
      // NOTE: We do NOT call lv_group_delete(m_input_group) here because:
      // 1. Objects in the group may already be freed (panels deleted before display)
-@@ -2147,6 +2189,12 @@
+@@ -1415,6 +1457,12 @@ void DisplayManager::install_color_transform_hook() {
      if (!m_original_flush_cb_for_color) {
          return;
      }
@@ -276,7 +305,7 @@
      lv_display_set_flush_cb(m_display, [](lv_display_t* d, const lv_area_t* area, uint8_t* px_map) {
          DisplayManager* self = DisplayManager::instance();
          if (self && area && px_map) {
-@@ -2216,6 +2264,25 @@
+@@ -1483,6 +1531,25 @@ void DisplayManager::install_color_transform_hook() {
                  self->m_remote_screen.on_frame(f);
              }
          }
@@ -302,6 +331,8 @@
          // Forward to the original backend flush
          if (self && self->m_original_flush_cb_for_color) {
              self->m_original_flush_cb_for_color(d, area, px_map);
+diff --git a/src/ui/gcode_preview_setup.cpp b/src/ui/gcode_preview_setup.cpp
+index 731558f2..b4414016 100644
 --- a/src/ui/gcode_preview_setup.cpp
 +++ b/src/ui/gcode_preview_setup.cpp
 @@ -13,6 +13,7 @@
@@ -312,7 +343,7 @@
  
  namespace helix::ui {
  
-@@ -24,6 +25,11 @@
+@@ -24,6 +25,11 @@ namespace {
  
  /// Read the three live ladder sources once and resolve them.
  PreviewModeDecision live_preview_mode() {
@@ -324,209 +355,85 @@
      const auto* config = get_runtime_config();
      return decide_preview_mode(config ? config->gcode_render_mode : -1,
                                 std::getenv("HELIX_GCODE_MODE") != nullptr,
---- a/src/ui/ui_panel_print_status.cpp
-+++ b/src/ui/ui_panel_print_status.cpp
-@@ -101,6 +101,15 @@
-         lv_obj_remove_event_cb_with_user_data(root, cb, owner);
+diff --git a/src/ui/print_preview_controller.cpp b/src/ui/print_preview_controller.cpp
+index 1ef99297..8c3f7dd6 100644
+--- a/src/ui/print_preview_controller.cpp
++++ b/src/ui/print_preview_controller.cpp
+@@ -53,6 +53,10 @@ void PrintPreviewController::attach_widgets(lv_obj_t* thumbnail, lv_obj_t* viewe
+ void PrintPreviewController::detach_widgets() {
+     if (gcode_viewer_ && lv_obj_is_valid(gcode_viewer_)) {
+         helix::ui::gcode_viewer_set_load_callback(gcode_viewer_, nullptr, nullptr);
++#ifdef HELIX_PLATFORM_SNAPMAKER_U1
++        gcode_viewer_set_first_frame_callback(gcode_viewer_, nullptr, nullptr);
++        gcode_viewer_set_paused(gcode_viewer_, true);
++#endif
      }
-     root = nullptr;
-+}
-+
-+static void detach_gcode_viewer_callbacks(lv_obj_t* viewer) {
-+    if (!viewer || !lv_is_initialized() || !lv_obj_is_valid(viewer))
-+        return;
-+    ui_gcode_viewer_set_load_callback(viewer, nullptr, nullptr);
-+    ui_gcode_viewer_set_first_frame_callback(viewer, nullptr, nullptr);
-+    ui_gcode_viewer_set_clear_callback(viewer, nullptr, nullptr);
-+    ui_gcode_viewer_set_paused(viewer, true);
- }
+     gcode_viewer_ = nullptr;
+     print_thumbnail_ = nullptr;
+@@ -209,6 +213,14 @@ void PrintPreviewController::load_file(const char* file_path, const std::string&
  
- // Global instance for legacy API and resize callback
-@@ -879,6 +888,8 @@
- }
- 
- void PrintStatusPanel::deinit_subjects() {
-+    // A deferred widget deletion can leave its load timer alive after this panel.
-+    detach_gcode_viewer_callbacks(gcode_viewer_);
-     if (!subjects_initialized_)
-         return;
- 
-@@ -1336,6 +1347,7 @@
- 
- void PrintStatusPanel::on_ui_destroyed() {
-     spdlog::debug("[{}] on_ui_destroyed() - nulling widget pointers", get_name());
-+    detach_gcode_viewer_callbacks(gcode_viewer_);
- 
-     // The tree is only detached here (the actual deletion is deferred), so the
-     // delete hook is still installed on it. Remove it now: the panel can be
-@@ -1816,6 +1828,15 @@
- 
-     spdlog::debug("[{}] Loading G-code file: {}", get_name(), file_path);
- 
+     // Start loading the file
+     gcode_load_filename_ = print_filename;
 +#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+    ui_gcode_viewer_set_first_frame_callback(
-+        gcode_viewer_, [](lv_obj_t*, void* data, bool success) {
-+            auto* self = static_cast<PrintStatusPanel*>(data);
-+            if (success && self->lifecycle_.want_viewer())
-+                self->show_gcode_viewer(true);
-+        }, this);
++    gcode_viewer_set_job_filename(gcode_viewer_, print_filename.c_str());
++    gcode_viewer_set_first_frame_callback(gcode_viewer_, [](lv_obj_t*, void* data, bool success) {
++        auto* self = static_cast<PrintPreviewController*>(data);
++        if (success && self->lifecycle_.want_viewer())
++            self->host_.show_viewer(true);
++    }, this);
 +#endif
-+
-     // Register callback to be notified when loading completes
-     ui_gcode_viewer_set_load_callback(
-         gcode_viewer_,
-@@ -1854,7 +1875,12 @@
-             // Show viewer if print is active or in terminal state (user can see
-             // where print stopped). Only skip in Idle.
-             if (self->lifecycle_.want_viewer()) {
+     helix::ui::gcode_viewer_set_layer_index_sidecar(gcode_viewer_, std::move(layer_index_sidecar));
+     helix::ui::gcode_viewer_load_file(gcode_viewer_, file_path);
+ }
+@@ -281,7 +293,11 @@ void PrintPreviewController::on_viewer_loaded(lv_obj_t* viewer, void* user_data,
+     // Show viewer if print is active or in terminal state (user can see
+     // where print stopped). Only skip in Idle.
+     if (self->lifecycle_.want_viewer()) {
 +#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+                // Keep the thumbnail until the shared renderer has a complete frame.
-+                ui_gcode_viewer_set_paused(viewer, false);
++        gcode_viewer_set_paused(viewer, false);
 +#else
-                 self->show_gcode_viewer(true);
+         self->host_.show_viewer(true);
 +#endif
-             }
+     }
  
-             // Force layout recalculation now that viewer is visible
-@@ -3700,6 +3726,9 @@
-             spdlog::info("[{}] Using cached G-code file ({} bytes): {}", get_name(), cached_size,
-                          temp_path);
-             temp_gcode_path_ = temp_path;
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+            ui_gcode_viewer_set_job_filename(gcode_viewer_, filename.c_str());
-+#endif
-             load_gcode_file(temp_path.c_str());
-             return;
-         } else {
-@@ -3724,11 +3753,14 @@
-         auto inner_token = lifetime_.token();
-         api_->transfers().download_file_to_path(
-             root, download_filename, temp_path,
--            [this, inner_token, temp_path](const std::string& path) {
--                inner_token.defer("PrintStatusPanel::gcode_download_ok", [this, path]() {
-+            [this, inner_token, temp_path, filename](const std::string& path) {
-+                inner_token.defer("PrintStatusPanel::gcode_download_ok", [this, path, filename]() {
-                     temp_gcode_path_ = path;
-                     spdlog::debug("[{}] Streamed G-code to disk, loading into viewer: {}",
-                                   get_name(), path);
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+                    ui_gcode_viewer_set_job_filename(gcode_viewer_, filename.c_str());
-+#endif
-                     load_gcode_file(path.c_str());
-                 });
-             },
---- a/src/ui/ui_panel_settings.cpp
-+++ b/src/ui/ui_panel_settings.cpp
-@@ -176,7 +176,7 @@
-     // Map dropdown index to render mode value
-     // With GLES: indices match mode values directly (0=Auto, 1=3D, 2=2D, 3=Thumbnail)
-     // Without GLES: reduced set (0=Auto, 1=2D Layers, 2=Thumbnail Only)
--#ifndef ENABLE_GLES_3D
-+#if !defined(ENABLE_GLES_3D) && !defined(HELIX_PLATFORM_SNAPMAKER_U1)
-     static const int INDEX_TO_MODE[] = {0, 2, 3}; // Auto, 2D Layers, Thumbnail Only
-     int mode = (index >= 0 && index <= 2) ? INDEX_TO_MODE[index] : 0;
- #else
-@@ -687,7 +687,7 @@
-     if (gcode_mode_row) {
-         lv_obj_t* gcode_dropdown = lv_obj_find_by_name(gcode_mode_row, "dropdown");
-         if (gcode_dropdown) {
--#ifndef ENABLE_GLES_3D
-+#if !defined(ENABLE_GLES_3D) && !defined(HELIX_PLATFORM_SNAPMAKER_U1)
-             // Without GLES, remove "3D View" option — use reduced set
-             // Indices: 0=Auto, 1=2D Layers, 2=Thumbnail Only
-             lv_dropdown_set_options(gcode_dropdown,
+     // Force layout recalculation now that viewer is visible
+diff --git a/src/ui/ui_print_select_detail_view.cpp b/src/ui/ui_print_select_detail_view.cpp
+index 256fbcda..477c8ae2 100644
 --- a/src/ui/ui_print_select_detail_view.cpp
 +++ b/src/ui/ui_print_select_detail_view.cpp
-@@ -64,11 +64,21 @@
- // toggle. Defined later in this TU.
- static void update_prep_time_label();
- 
-+static void detach_gcode_viewer_callbacks(lv_obj_t* viewer) {
-+    if (!viewer || !lv_is_initialized() || !lv_obj_is_valid(viewer))
-+        return;
-+    ui_gcode_viewer_set_load_callback(viewer, nullptr, nullptr);
-+    ui_gcode_viewer_set_first_frame_callback(viewer, nullptr, nullptr);
-+    ui_gcode_viewer_set_clear_callback(viewer, nullptr, nullptr);
-+    ui_gcode_viewer_set_paused(viewer, true);
-+}
-+
- // ============================================================================
- // Lifecycle
- // ============================================================================
- 
- PrintSelectDetailView::~PrintSelectDetailView() {
-+    detach_gcode_viewer_callbacks(gcode_viewer_);
-     // Clear static instance pointer
-     if (s_detail_view_instance == this) {
-         s_detail_view_instance = nullptr;
-@@ -263,6 +273,10 @@
-     print_button_ = lv_obj_find_by_name(overlay_root_, "print_button");
- 
-     // Find and configure G-code viewer widget
-+#ifdef HELIX_PLATFORM_SNAPMAKER_U1
-+    if (auto* row = lv_obj_find_by_name(overlay_root_, "sliced_colors_row"))
-+        lv_obj_delete(row); // The shared native palette has no sliced/AMS override mode.
-+#endif
-     gcode_viewer_ = lv_obj_find_by_name(overlay_root_, "detail_gcode_viewer");
-     if (gcode_viewer_) {
-         spdlog::debug("[DetailView] G-code viewer widget found");
-@@ -840,15 +854,8 @@
- void PrintSelectDetailView::cleanup() {
-     spdlog::debug("[DetailView] cleanup()");
- 
--    // Pause viewer before subject cleanup to avoid rendering with freed subjects.
--    // Drop the first-frame callback too: it captures `this` and writes
--    // detail_viewer_first_frame_, which subjects_.deinit_all() below destroys.
--    // The viewer outlives this object on some teardown paths, and paused
--    // rendering is not a guarantee — unpausing anywhere else would resurrect it.
--    if (gcode_viewer_) {
--        ui_gcode_viewer_set_paused(gcode_viewer_, true);
--        ui_gcode_viewer_set_first_frame_callback(gcode_viewer_, nullptr, nullptr);
--    }
-+    // Parsing may finish while paused, so detach callbacks before freeing subjects.
-+    detach_gcode_viewer_callbacks(gcode_viewer_);
- 
-     // Expire all outstanding async tokens
-     lifetime_.invalidate();
-@@ -874,6 +881,7 @@
- 
- void PrintSelectDetailView::on_ui_destroyed() {
-     spdlog::debug("[DetailView] on_ui_destroyed() - nulling widget pointers");
-+    detach_gcode_viewer_callbacks(gcode_viewer_);
- 
-     // Invalidate outstanding tokens so in-flight async callbacks (gcode download,
-     // metadata fetch, load callbacks) bail out — they captured pointers to
-@@ -2310,6 +2318,13 @@
-             spdlog::debug("[DetailView] G-code preview loaded successfully");
+@@ -2729,6 +2729,13 @@ void PrintSelectDetailView::begin_viewer_load(const std::string& path,
          },
          this);
+     helix::ui::gcode_viewer_set_layer_index_sidecar(gcode_viewer_, std::move(layer_index_sidecar));
 +#ifdef HELIX_PLATFORM_SNAPMAKER_U1
 +    const std::string job_filename = current_path_.empty() ? current_filename_ :
 +                                    current_path_ + "/" + current_filename_;
 +    auto* estimated_time = lv_xml_get_subject(nullptr, "selected_print_time");
-+    ui_gcode_viewer_set_job_filename(gcode_viewer_, job_filename.c_str(),
-+                                    estimated_time ? lv_subject_get_string(estimated_time) : nullptr);
++    helix::ui::gcode_viewer_set_job_filename(gcode_viewer_, job_filename.c_str(),
++        estimated_time ? lv_subject_get_string(estimated_time) : nullptr);
 +#endif
-     ui_gcode_viewer_load_file(gcode_viewer_, path.c_str());
+     helix::ui::gcode_viewer_load_file(gcode_viewer_, path.c_str());
  }
  
---- a/src/ui/ui_settings_printing.cpp
-+++ b/src/ui/ui_settings_printing.cpp
-@@ -183,7 +183,7 @@
-     lv_obj_t* dropdown = lv_obj_find_by_name(row, "dropdown");
-     if (dropdown) {
+diff --git a/src/ui/ui_settings_appearance.cpp b/src/ui/ui_settings_appearance.cpp
+index 3afc7c8c..9f3400c1 100644
+--- a/src/ui/ui_settings_appearance.cpp
++++ b/src/ui/ui_settings_appearance.cpp
+@@ -99,7 +99,7 @@ void AppearanceSettingsOverlay::register_callbacks() {
+         {"on_gcode_mode_changed",
+          [](lv_event_t* e) {
+              int index = event_selected(e);
+-#ifndef ENABLE_GLES_3D
++#if !defined(ENABLE_GLES_3D) && !defined(HELIX_PLATFORM_SNAPMAKER_U1)
+              static const int kIndexToMode[] = {0, 2, 3}; // Auto, 2D Layers, Thumbnail Only
+              int mode = (index >= 0 && index <= 2) ? kIndexToMode[index] : 0;
+ #else
+@@ -170,7 +170,7 @@ void AppearanceSettingsOverlay::init_gcode_mode_dropdown() {
+     lv_obj_t* row = helix::ui::find_required(overlay_root_, "row_gcode_mode", get_name());
+     if (lv_obj_t* dropdown = helix::ui::find_required(row, "dropdown", get_name())) {
          auto& display_settings = DisplaySettingsManager::instance();
 -#ifndef ENABLE_GLES_3D
 +#if !defined(ENABLE_GLES_3D) && !defined(HELIX_PLATFORM_SNAPMAKER_U1)
          // Without GLES, remove "3D View" option
          lv_dropdown_set_options(dropdown, (std::string(lv_tr("Auto")) + "\n" + lv_tr("2D Layers") +
                                             "\n" + lv_tr("Thumbnail Only"))
-@@ -232,7 +232,7 @@
- }
- 
- void PrintingSettingsOverlay::handle_gcode_mode_changed(int index) {
--#ifndef ENABLE_GLES_3D
-+#if !defined(ENABLE_GLES_3D) && !defined(HELIX_PLATFORM_SNAPMAKER_U1)
-     static const int INDEX_TO_MODE[] = {0, 2, 3}; // Auto, 2D Layers, Thumbnail Only
-     int mode = (index >= 0 && index <= 2) ? INDEX_TO_MODE[index] : 0;
- #else

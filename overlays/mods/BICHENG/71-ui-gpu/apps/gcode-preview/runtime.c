@@ -69,7 +69,7 @@ static void *worker(void *context){
         pthread_mutex_lock(&p->mutex);
         while(!p->stop&&!p->wanted){
             if(p->path[0]&&!p->status.paused){
-                unsigned interval=progress.state==JOB_PRINTING||progress.state==JOB_PAUSED?250:1000;
+                unsigned interval=progress.state==JOB_PRINTING?100:progress.state==JOB_PAUSED?250:1000;
                 uint64_t elapsed=nanoseconds()/1000000-queried;
                 unsigned delay=polling?22:elapsed>=interval?1:interval-(unsigned)elapsed;
                 struct timespec until;clock_gettime(CLOCK_MONOTONIC,&until);
@@ -112,7 +112,7 @@ static void *worker(void *context){
         }
         if(paused){progress_cancel(client);polling=0;continue;}
         uint64_t now=nanoseconds()/1000000;
-        unsigned interval=progress.state==JOB_PRINTING||progress.state==JOB_PAUSED?250:1000;
+        unsigned interval=progress.state==JOB_PRINTING?100:progress.state==JOB_PAUSED?250:1000;
         if(polling||!queried||now-queried>=interval){
             PrintProgress next;
             if(!client)client=progress_create();
@@ -120,7 +120,8 @@ static void *worker(void *context){
             int result=progress_poll(client,&next);polling=result==1;
             if(!result){
                 if(offline||next.state!=progress.state||strcmp(next.filename,progress.filename)||
-                   next.file_position!=progress.file_position||next.file_size!=progress.file_size)redraw=1;
+                   next.file_position!=progress.file_position||next.file_size!=progress.file_size||
+                   next.current_layer!=progress.current_layer||next.total_layers!=progress.total_layers)redraw=1;
                 progress=next;offline=0;
             }else if(result<0){if(!offline)redraw=1;offline=1;}
         }
@@ -161,8 +162,18 @@ static void *worker(void *context){
         if(tracking&&gpu){
             if(completed>model.count)completed=model.count;
             if(!offline&&progress.state==JOB_COMPLETE){completed=model.count;view.layer=model.layers-1;}
-            else if(!offline&&(progress.state==JOB_PRINTING||progress.state==JOB_PAUSED))
+            else if(!offline&&(progress.state==JOB_PRINTING||progress.state==JOB_PAUSED)) {
                 gcode_progress(&model,progress.file_position,&completed,&view.layer);
+                /* SD position is queued work. Match the printer's layer when the
+                   slicer and model agree, and never highlight a future layer. */
+                if(progress.total_layers==model.layers) {
+                    view.layer=progress.current_layer?progress.current_layer-1:0;
+                    size_t first=view.layer?model.layer_end[view.layer-1]:0;
+                    if(completed<first)completed=first;
+                    if(completed>model.layer_end[view.layer])completed=model.layer_end[view.layer];
+                    if(!progress.current_layer)completed=0;
+                }
+            }
             else {size_t ignored;gcode_progress(&model,completed?model.line_end[completed/2-1]:0,&ignored,&view.layer);}
             view.completed=completed;
         }
