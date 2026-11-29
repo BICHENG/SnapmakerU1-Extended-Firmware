@@ -15,6 +15,15 @@ int main(){
     assert(parse(p)==0&&p.state==JOB_PRINTING&&p.file_position==128);
     assert(!std::strcmp(p.filename,"sub/模型.gcode"));
     auto& status=root.at("result").at("status");
+    auto& stats=status.at("print_stats");
+    assert(p.current_layer==0&&p.total_layers==0);
+    stats.as_object()["info"]={{"current_layer",3},{"total_layer",10}};
+    assert(parse(p)==0&&p.current_layer==3&&p.total_layers==10);
+    stats.at("info").at("current_layer")=0;assert(parse(p)==0&&p.current_layer==0);
+    stats.at("info").at("current_layer")=11;assert(parse(p)==-1);
+    stats.at("info").at("current_layer")=-1;assert(parse(p)==-1);
+    stats.at("info").at("current_layer")=nullptr;assert(parse(p)==0&&p.total_layers==0);
+    stats.at("info").at("total_layer")=nullptr;assert(parse(p)==0&&p.total_layers==0);
     for(auto state:{"paused","complete","cancelled","error","standby"}){
         status.at("print_stats").at("state")=state;assert(parse(p)==0);
     }

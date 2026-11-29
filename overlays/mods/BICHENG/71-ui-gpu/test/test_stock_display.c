@@ -77,7 +77,7 @@ int stock_perf_attach(uintptr_t base,const char *version,void *display,int gpu,u
 {
     assert(base==vendor_base && display==display_memory && mutex_depth==1);
     attachments++; actual_refresh=refresh; actual_animation=animation; attached_gpu=gpu;
-    return strcmp(version,"2.1.0.157")?0:1;
+    return strcmp(version,"2.1.2.159")?0:1;
 }
 void stock_perf_poll(void) { assert(!mutex_depth); polls++; }
 

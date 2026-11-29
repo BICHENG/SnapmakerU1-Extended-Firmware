@@ -69,8 +69,8 @@ int main(void)
     void *display=(void *)(uintptr_t)0x1234;
     assert(stock_perf_attach(base,"2.0.0.205",display,0,33,0)==0);
     stock_perf_poll(); assert(!registrations && access(output_path,F_OK)!=0);
-    assert(stock_perf_attach(base,"2.1.0.157",display,0,33,33)==1);
-    assert(stock_perf_attach(base,"2.1.0.157",display,0,33,33)==1 && registrations==1);
+    assert(stock_perf_attach(base,"2.1.2.159",display,0,33,33)==1);
+    assert(stock_perf_attach(base,"2.1.2.159",display,0,33,33)==1 && registrations==1);
     emit(REFR_START,UINT64_C(2000000000),NULL);
     emit(REFR_READY,UINT64_C(2000500000),NULL);
     stock_perf_poll();
@@ -81,7 +81,7 @@ int main(void)
     assert(strstr(text,"\"rendered_frames\":0") && strstr(text,"\"actual_fps\":0.0000"));
     assert(strstr(text,"\"idle_refreshes\":1") && strstr(text,"\"drawn_frame_refresh_ms\":null"));
 
-    assert(stock_perf_attach(base,"2.1.0.157",display,1,22,22)==1 && registrations==1);
+    assert(stock_perf_attach(base,"2.1.2.159",display,1,22,22)==1 && registrations==1);
     stock_perf_poll();
     const int32_t large_area[]={10,20,19,39}, small_area[]={-2,8,0,11};
     for(unsigned i=0;i<20;i++) {
@@ -117,7 +117,7 @@ int main(void)
     emit(REFR_READY,UINT64_C(16100000000),NULL);
     fake_time=UINT64_C(21000000000); stock_perf_poll(); read_output(text,sizeof(text));
     assert(strstr(text,"\"complete\":false") && strstr(text,"\"sequence_errors\":1"));
-    assert(stock_perf_attach(base,"2.1.0.157",display,0,33,33)==1);
+    assert(stock_perf_attach(base,"2.1.2.159",display,0,33,33)==1);
     for(unsigned i=0;i<EVENT_CAPACITY+1;i++) emit(REFR_START,fake_time+100,NULL);
     fake_time=UINT64_C(26000000000); stock_perf_poll(); read_output(text,sizeof(text));
     assert(strstr(text,"\"dropped_events\":1") && strstr(text,"\"complete\":false"));
