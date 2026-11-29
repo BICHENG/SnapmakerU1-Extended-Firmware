@@ -162,9 +162,11 @@ void update_controls(Viewer& viewer) {
                   status.layers ? status.layer + 1 : 0, status.layers, status.layer_height);
     std::string text(label);
     std::string time_text;
-    if (status.live_available && !viewer.job_filename.empty() &&
-        viewer.job_filename == get_printer_state().print_state().get_effective_print_filename()) {
-        const int remaining = lv_subject_get_int(get_printer_state().print_state().get_print_time_left_subject());
+    auto& printing = get_printer_state().print_state();
+    const char* raw_filename = lv_subject_get_string(printing.get_print_filename_subject());
+    if (status.live_available && !viewer.job_filename.empty() && raw_filename &&
+        viewer.job_filename == raw_filename) {
+        const int remaining = lv_subject_get_int(printing.get_print_time_left_subject());
         if (remaining > 0) {
             std::snprintf(label, sizeof(label), "%s %dh%02dm", lv_tr("remaining"),
                           remaining / 3600, (remaining / 60) % 60);
@@ -472,6 +474,12 @@ void gcode_viewer_set_job_filename(lv_obj_t* object, const char* filename,
                                     const char* estimated_time) {
     if (auto* viewer = state(object)) {
         viewer->next_job_filename = filename ? filename : "";
+        auto& printing = get_printer_state().print_state();
+        const char* raw_filename = lv_subject_get_string(printing.get_print_filename_subject());
+        // Archive titles differ from the extracted G-code reported by print_stats.
+        if (!viewer->next_job_filename.empty() && raw_filename && *raw_filename &&
+            viewer->next_job_filename == printing.get_effective_print_filename())
+            viewer->next_job_filename = raw_filename;
         viewer->next_estimated_time = estimated_time ? estimated_time : "";
     }
 }
