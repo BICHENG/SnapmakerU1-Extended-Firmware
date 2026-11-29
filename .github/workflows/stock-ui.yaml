@@ -60,6 +60,9 @@ jobs:
       - name: Check remote screen lifecycle
         if: hashFiles('overlays/firmware-extended/61-app-remote-screen/test/screen-lifecycle.test.mjs') != ''
         run: node --test overlays/firmware-extended/61-app-remote-screen/test/screen-lifecycle.test.mjs
+      - name: Check stock camera compatibility guard
+        if: hashFiles('overlays/firmware-extended/60-app-camera/test/test_camera_abi.py') != ''
+        run: python3 overlays/firmware-extended/60-app-camera/test/test_camera_abi.py
       - name: Build firmware
         run: |
           ./dev.sh make firmware
