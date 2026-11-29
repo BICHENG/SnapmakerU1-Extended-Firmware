@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     chmod(socket_path, 0660);
     fprintf(stderr, "Framebuffer %ux%u -> MPP H264 at %d fps\n", var.xres, var.yres, fps);
     while (running) {
-        sock_accept_clients(&socket_ctx);
+        sock_accept_clients(&socket_ctx, 0);
         if (!socket_ctx.num_clients) {
             sock_ctx_t *sockets[] = {&socket_ctx, NULL};
             sock_wait_fds(sockets, 250);
