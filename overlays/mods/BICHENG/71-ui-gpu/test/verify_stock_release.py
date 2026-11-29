@@ -10,7 +10,7 @@ parser.add_argument('elf',type=Path)
 parser.add_argument('--report',type=Path)
 args=parser.parse_args()
 path=args.elf;data=path.read_bytes()
-assert hashlib.sha256(data).hexdigest()=='2cf51b704a1d750f269f4132f108197ea7ec3b4b0865b070b87e150bf9d0e472'
+assert hashlib.sha256(data).hexdigest()=='fe4f383c6964e1bb6401685163607aa7ad48361bfaf42a7b31b4c7d95bc32159'
 with path.open('rb') as f:
     elf=ELFFile(f);section=elf.get_section_by_name('.text');raw=section.data();base=section['sh_addr']
     segments=[(s['p_vaddr'],s['p_offset'],s['p_filesz']) for s in elf.iter_segments() if s['p_type']=='PT_LOAD']

@@ -31,8 +31,8 @@ static const DisplayAbi display_abis[] = {
     {.version="2.0.0.205",.sha256="bd2d80e9084c6709161fd9ca4130f06c57e89b00ffa596bc6c5706c4f1aebda4",
      .executable_size=7010568,.global_got=0x69ff40,.lock=0x6cfb0,.unlock=0x6cfd0,.timer_set_period=0x7a130,
      .global_display_offset=0x28,.display_timer_offset=0x380,.main_sleep=0x3bb78,.main_short_sleep=0x3bb90},
-    {.version="2.1.0.157",.sha256="2cf51b704a1d750f269f4132f108197ea7ec3b4b0865b070b87e150bf9d0e472",
-     .executable_size=6563736,.global_got=0x640f38,.lock=0x3fcf0,.unlock=0x3fd10,.timer_set_period=0x4ce70,
+    {.version="2.1.2.159",.sha256="fe4f383c6964e1bb6401685163607aa7ad48361bfaf42a7b31b4c7d95bc32159",
+     .executable_size=6563736,.global_got=0x641f38,.lock=0x3fcf0,.unlock=0x3fd10,.timer_set_period=0x4ce70,
      .animation_get_timer=0x44350,.invalidate_area=0x55c00,.global_display_offset=0x28,.display_timer_offset=0x380,
      .indev_get_next=0x10470,.indev_get_read_timer=0x10930,
      .main_sleep=0xe8b8,.main_short_sleep=0xe8d0}
@@ -62,7 +62,7 @@ static void native_flush(void *display, const int32_t *area, uint8_t *pixels)
 
 static void attach_presenter(void *display)
 {
-    if(baseline || !display || presented_display || strcmp(vendor_abi->version, "2.1.0.157")) return;
+    if(baseline || !display || presented_display || strcmp(vendor_abi->version, "2.1.2.159")) return;
     const int32_t *resolution = display;
     uintptr_t *flush = (uintptr_t *)((char *)display + 0x38);
     if(resolution[0] != 480 || resolution[1] != 320 || *flush != vendor_base + 0x13620) return;
@@ -124,7 +124,7 @@ static void benchmark_poll(uint64_t now)
         display_log("repaint benchmark rejected: duration must be 1..15 seconds\n");
         return;
     }
-    if(benchmark_until || strcmp(vendor_abi->version,"2.1.0.157")) {
+    if(benchmark_until || strcmp(vendor_abi->version,"2.1.2.159")) {
         display_log("repaint benchmark rejected: already active or unsupported GUI version\n");
         return;
     }
@@ -182,7 +182,7 @@ __attribute__((constructor)) static void display_init(void)
     if(base) {
         vendor_base=base; vendor_abi=abi;
         const char *original=getenv("UI_DISPLAY_BASELINE");
-        if(strcmp(abi->version,"2.1.0.157")==0 && !(original && !strcmp(original,"1")))
+        if(strcmp(abi->version,"2.1.2.159")==0 && !(original && !strcmp(original,"1")))
             display_log("GUI %s: release debug assertions removed=%d; public validation APIs retained\n",
                         abi->version,stock_release_apply(base));
     }

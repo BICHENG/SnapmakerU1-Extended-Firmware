@@ -11,8 +11,8 @@ import subprocess
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "1.0.7"
-REVISION = "faed4e35010e970ba5612e9b2e109c52a11965a6"
+VERSION = "1.1.1"
+REVISION = "334379da65d5eb60e446c4f77110ba98bdbe197d"
 OVERLAY = Path("overlays/mods/BICHENG/71-ui-gpu")
 PATCH = OVERLAY / "apps/helix-gpu-shared.patch"
 PREVIEW = OVERLAY / "apps/gcode-preview"

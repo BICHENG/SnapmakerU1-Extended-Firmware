@@ -19,8 +19,8 @@ jobs:
       - name: Fetch and prepare pinned Helix source
         if: steps.binary.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch v1.0.7 https://github.com/prestonbrown/helixscreen.git helix
-          test "$(git -C helix rev-parse HEAD)" = faed4e35010e970ba5612e9b2e109c52a11965a6
+          git clone --depth 1 --branch v1.1.1 https://github.com/prestonbrown/helixscreen.git helix
+          test "$(git -C helix rev-parse HEAD)" = 334379da65d5eb60e446c4f77110ba98bdbe197d
           git -C helix submodule update --init --recursive --depth 1
           python3 .github/scripts/prepare-helix-gpu.py prepare helix
       - uses: docker/setup-buildx-action@v3

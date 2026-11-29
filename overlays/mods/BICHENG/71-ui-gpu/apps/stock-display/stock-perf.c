@@ -101,7 +101,7 @@ int stock_perf_attach(uintptr_t base, const char *verified_version, void *displa
                       int gpu_enabled, unsigned refresh_period_ms, unsigned animation_period_ms)
 {
     if(!verified_version) return -1;
-    if(strcmp(verified_version, "2.1.0.157")) return 0;
+    if(strcmp(verified_version, "2.1.2.159")) return 0;
     if(!base || !display || !refresh_period_ms) return -1;
     uintptr_t attached = atomic_load_explicit(&source.display, memory_order_acquire);
     if(attached && (attached != (uintptr_t)display || source.base != base)) return -1;
@@ -228,7 +228,7 @@ static int write_snapshot(uint64_t now)
     if(fd<0) return -1;
     FILE *file=fdopen(fd,"w");
     if(!file) { close(fd); unlink(temporary); return -1; }
-    fprintf(file,"{\"version\":\"2.1.0.157\",\"mode\":\"gpu_%s\",\"gpu_output_enabled\":%s,"
+    fprintf(file,"{\"version\":\"2.1.2.159\",\"mode\":\"gpu_%s\",\"gpu_output_enabled\":%s,"
         "\"renderer_status\":\"/tmp/ui-renderer.json\","
         "\"attached\":%s,\"refresh_period_ms\":%u,\"window_ms\":%.3f,\"monotonic_ms\":%.3f,"
         "\"rendered_frames\":%u,\"actual_fps\":%.4f,\"idle_refreshes\":%u,\"refreshes\":%u,"
