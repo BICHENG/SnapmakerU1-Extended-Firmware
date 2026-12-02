@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import ssl
 import sys
 import threading
@@ -33,6 +34,13 @@ MAX_CHUNK_BYTES = RATE * 2
 BUFFER_BYTES = RATE * 2 * 2
 PRIME_BYTES = RATE * 2
 DEFAULT_IDLE_TIMEOUT_S = 10.0
+CAPTURE_HEADERS = {
+    "frame": "X-Capture-Frame",
+    "rate": "X-Capture-Rate",
+    "context_us": "X-Capture-Context-Us",
+    "client_us": "X-Capture-Client-Us",
+    "queue_us": "X-Capture-Queue-Us",
+}
 
 
 def utc_now():
@@ -45,11 +53,33 @@ class ServiceError(Exception):
         self.status, self.message, self.details = status, message, details
 
 
+class InputTap:
+    """Publish each accepted chunk to an optional local recorder before playout."""
+
+    def __init__(self, address):
+        self.address = str(address)
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.socket.setblocking(False)
+
+    def send(self, metadata, payload):
+        header = json.dumps(metadata, separators=(",", ":")).encode()
+        try:
+            self.socket.sendto(header + b"\n" + payload, self.address)
+        except OSError:
+            # The recorder owns the socket. Absence and backpressure must not
+            # interrupt the microphone, and a recorder detects gaps by sequence.
+            pass
+
+    def close(self):
+        self.socket.close()
+
+
 class Microphone:
     """Own the current session and its one bounded PCM buffer."""
 
-    def __init__(self, output, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S):
+    def __init__(self, output, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S, input_tap=None):
         self.output = output
+        self.input_tap = input_tap
         self.idle_timeout_s = idle_timeout_s
         self.lock = threading.RLock()
         self.session = None
@@ -60,6 +90,7 @@ class Microphone:
         self.frames_written = 0
         self.dropped_frames = 0
         self.underrun_frames = 0
+        self.padded_frames = 0
         self.device_ready = False
         self.last_error = ""
         self.stopping = threading.Event()
@@ -89,6 +120,10 @@ class Microphone:
         reported = metadata.get("audio_context_sample_rate")
         if reported is not None and (type(reported) is not int or reported != RATE):
             raise ServiceError(400, "the device requires 48000 Hz audio")
+        track = metadata.get("track_settings", {})
+        capture = metadata.get("capture_settings", {})
+        if not isinstance(track, dict) or not isinstance(capture, dict):
+            raise ServiceError(400, "capture settings must be objects")
         with self.lock:
             self._expire()
             if (self.session and self.session["state"] == "OPEN"
@@ -113,6 +148,12 @@ class Microphone:
                 "sample_count": 0,
                 "sample_rate": RATE,
                 "channels": 1,
+                "track_settings": {key: track[key] for key in (
+                    "sampleRate", "channelCount", "latency", "echoCancellation",
+                    "noiseSuppression", "autoGainControl") if key in track},
+                "capture_settings": {key: capture[key] for key in (
+                    "sample_rate", "channels", "dsp", "capabilities_available")
+                    if key in capture},
             }
             return self.session["session_id"], token
 
@@ -128,7 +169,8 @@ class Microphone:
                 self._clear()
             return {"state": session["state"]}
 
-    def accept(self, session_id, token, seq, sample_count, sample_rate, channels, payload):
+    def accept(self, session_id, token, seq, sample_count, sample_rate, channels,
+               payload, capture=None):
         with self.lock:
             session = self._authorize(session_id, token)
             if session["state"] != "OPEN":
@@ -151,6 +193,12 @@ class Microphone:
             session["sample_count"] += sample_count
             session["last_received_utc"] = utc_now()
             self.last_activity = now
+            if self.input_tap is not None:
+                self.input_tap.send({
+                    "session_id": session_id, "seq": seq, "samples": sample_count,
+                    "rate": sample_rate, "received_monotonic": now,
+                    "capture": capture or {},
+                }, payload)
             if not self.buffer and not self.primed:
                 self.prime_started = now
             self.buffer.extend(payload)
@@ -168,11 +216,13 @@ class Microphone:
                     self.buffer and time.monotonic() - self.prime_started >= 2.0):
                 self.primed = True
             if not self.primed:
+                self.padded_frames += BLOCK_BYTES // 2
                 return bytes(BLOCK_BYTES)
             count = min(len(self.buffer), BLOCK_BYTES)
             block = bytes(self.buffer[:count])
             del self.buffer[:count]
             if count < BLOCK_BYTES:
+                self.padded_frames += (BLOCK_BYTES - count) // 2
                 # Refill after an underrun instead of emitting isolated fragments.
                 self.primed = False
                 self.prime_started = time.monotonic()
@@ -190,9 +240,16 @@ class Microphone:
                 "format": "s16le", "rate": RATE, "channels": 1,
                 "device_ready": self.device_ready,
                 "buffered_frames": len(self.buffer) // 2,
+                "primed": self.primed,
+                "received_frames": session.get("sample_count", 0),
+                "received_chunks": session.get("chunks_accepted", 0),
+                "sequence_gaps": session.get("gap_count", 0),
                 "dropped_frames": self.dropped_frames,
                 "underrun_frames": self.underrun_frames,
+                "padded_frames": self.padded_frames,
                 "frames_written": self.frames_written,
+                "track_settings": session.get("track_settings", {}),
+                "capture_settings": session.get("capture_settings", {}),
                 "last_error": self.last_error,
             }
 
@@ -414,8 +471,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         sample_rate = header_int("X-Sample-Rate", minimum=44100, maximum=48000)
         channels = header_int("X-Channels", minimum=1, maximum=1)
         payload = self._body(MAX_CHUNK_BYTES)
+        capture = {}
+        for key, name in CAPTURE_HEADERS.items():
+            value = self.headers.get(name, "")
+            if re.fullmatch(r"[0-9]{1,16}", value) and int(value) < 2**53:
+                capture[key] = int(value)
         result = self.microphone.accept(
-            session_id, self._token(), seq, sample_count, sample_rate, channels, payload)
+            session_id, self._token(), seq, sample_count, sample_rate, channels, payload, capture)
         self._send(200, result)
 
 
@@ -479,6 +541,7 @@ def main(argv=None):
     parser.add_argument("--phone-html", default="/usr/local/share/auxmic/phone.html")
     parser.add_argument("--device", default="hw:Loopback,0,0")
     parser.add_argument("--output-wav", type=Path, help="local debug output instead of ALSA")
+    parser.add_argument("--input-tap", type=Path, help="Unix datagram socket owned by a local recorder")
     parser.add_argument("--idle-timeout-s", type=float, default=DEFAULT_IDLE_TIMEOUT_S)
     parser.add_argument("--insecure-http", action="store_true", help="localhost debugging only")
     args = parser.parse_args(argv)
@@ -487,8 +550,9 @@ def main(argv=None):
     if args.insecure_http and args.host not in ("127.0.0.1", "::1", "localhost"):
         parser.error("--insecure-http is limited to localhost")
     output = WaveOutput(args.output_wav) if args.output_wav else AlsaOutput(args.device)
-    microphone = Microphone(output, args.idle_timeout_s)
     token = load_or_create_pairing_token(args.config_dir / "pairing.token")
+    input_tap = InputTap(args.input_tap) if args.input_tap else None
+    microphone = Microphone(output, args.idle_timeout_s, input_tap)
     server = AuxmicServer((args.host, args.port), microphone, token, args.phone_html)
     try:
         if not args.insecure_http:
@@ -502,6 +566,9 @@ def main(argv=None):
         print(f"auxmic: {error}", file=sys.stderr)
         server.server_close()
         return 1
+    finally:
+        if input_tap is not None:
+            input_tap.close()
     return 0
 
 

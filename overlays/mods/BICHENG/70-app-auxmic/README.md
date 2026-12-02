@@ -59,6 +59,24 @@ Firmware Config shows the phone URL and pairing code. Credentials and the TLS
 certificate persist in `/home/lava/printer_data/config/extended/auxmic/`. Logs go
 to syslog through the supervisor. Normal chunk uploads are not logged.
 
+The phone keeps its microphone, AudioContext and screen wake lock while retrying
+a failed transport or creating a replacement session after a service restart.
+Request deadlines include the response body. Receive health uses sample-counter
+progress and the phone's monotonic clock, so printer clock changes do not cause
+a false disconnect. Page updates preserve the active capture and respect an
+explicit stop. Returning to the foreground reacquires a released wake lock.
+The page reopens the microphone after five seconds of exact digital zeros on a
+track that has carried nonzero samples. A track that starts silent stays open.
+If the audio context fails to resume within five seconds after capture permission
+is granted, the page releases the stalled capture and retries.
+Reconnection assumes the same reachable HTTPS origin, trusted certificate and
+pairing credential, plus an active browser capture permission. Firmware updates
+must include these files; browser eviction or revoked permission requires a new
+capture start.
+
+The spectrogram stores its history on a canvas and writes one new column per
+frame. The browser draws the history in chronological order from that canvas.
+
 The default capture alias uses the fixed loopback subdevice `hw:Loopback,1,0`.
 Use one direct capture client at a time:
 
@@ -74,11 +92,38 @@ block that exhausted a primed buffer; it is not total silence duration. Counters
 reset when the service restarts. An open session alone does not prove sound is
 arriving; also inspect its chunk counters or record from the card.
 
+`received_frames`, `received_chunks` and `sequence_gaps` describe the current
+phone session. `padded_frames` counts all silence inserted by the output loop,
+including priming and idle time; `underrun_frames` retains its narrower meaning.
+Compare counter changes within one service instance and one phone session.
+The registry also exposes the phone's reported capture/DSP settings without
+device identifiers or credentials. Missing settings remain unknown.
+
+## Input recording
+
+The service can send each authenticated PCM chunk to a local Unix datagram
+socket before it enters the ALSA buffer. The device init script selects
+`/run/auxmic-input.sock`. A recorder binds that path while recording and grants
+write access to the service group, `audio`. The recorder owns the socket and its
+files. Live audio continues when a recorder is absent or falls behind.
+
+Each datagram contains a JSON line followed by the original little-endian
+mono PCM. The line includes the session ID, upload sequence, sample count,
+sample rate and printer monotonic arrival time. Updated phone pages also send
+the AudioWorklet frame index, timestamps from the audio and browser monotonic
+clocks, and time spent in the send queue. A recorder uses the sample index and
+sequence to mark discontinuities. It can compare this input to the ALSA output,
+whose clock and short playback buffer can cause padding or discarded frames.
+
 ## Local development
 
 ```sh
 python3 -m unittest discover -s overlays/mods/BICHENG/70-app-auxmic/test -v
 ```
+
+When Node is available, the same command runs the shipped phone script's recovery
+tests, including a refused connection, stalled response body, page update during
+reconnection, and late responses after source replacement or stop.
 
 To run the same phone protocol without an ALSA device:
 
