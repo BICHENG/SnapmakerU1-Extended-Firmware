@@ -16,6 +16,10 @@ This is an independent project and is not affiliated with Snapmaker.
 
 Get the latest pre-built firmware from [Releases](https://github.com/paxx12/SnapmakerU1/releases).
 
+## This fork
+
+This is the `stock-ui` daily integration. See [Maintaining the BICHENG fork](docs/feature-branches.md) for feature branches and the build entry point.
+
 ## Documentation
 
 See [User Documentation](https://snapmakeru1-extended-firmware.pages.dev/) for features, installation instructions, and usage guides.
