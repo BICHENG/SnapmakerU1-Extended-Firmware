@@ -67,15 +67,6 @@ vi /home/lava/printer_data/config/extended/moonraker/04_remote_screen.cfg
 - Check if physical printer screen responds
 - Restart service: `ssh lava@<printer-ip>` then `sudo /etc/init.d/S99fb-http restart`
 
-## Technical Details
+## Technical details
 
-The `/screen/` viewer receives MPP-encoded H.264 video over WebRTC and sends
-touch input through a WebRTC data channel. HTTP handles the page,
-authentication and connection signalling. Snapshot and local HTTP touch
-endpoints remain available for diagnostics; the viewer does not use them for
-continuous video or pointer input.
-
-Touch currently uses reliable, ordered delivery. Packet loss can delay newer
-movement behind retransmissions, so using WebRTC alone does not guarantee
-smooth operation on a weak network. See the [overlay README](../overlays/firmware-extended/61-app-remote-screen/README.md)
-for input ownership, disconnect recovery and the current buffering limitation.
+Screen video uses MPP and WebRTC, and touch uses WebRTC data channels. The machine camera (`case`) and screen mirror (`gui`) are separate sources. See the [remote screen implementation](../overlays/firmware-extended/61-app-remote-screen/README.md) for frame capture, refresh and touch behavior.
